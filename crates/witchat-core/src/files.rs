@@ -4,10 +4,11 @@
 //! Like iOS, an unsigned or forged raw file is neither shown nor relayed.
 
 use crate::events::MeshEvent;
-use crate::router::{Ingest, MeshRouter};
+use crate::router::{within_outbound_budget, Ingest, MeshRouter};
 use sha2::{Digest, Sha256};
 use std::time::Instant;
 use witchat_crypto::{sign_packet, verify_packet_with};
+use witchat_protocol::fragment::{chunk_for_link_with_recipient, fits_fragment_budget};
 use witchat_protocol::packet::now_millis;
 use witchat_protocol::{
     BurstKind, FilePacket, MediaKind, MessageType, NoisePayloadType, Packet, PeerId, VoiceBurst, DEFAULT_TTL,
@@ -17,6 +18,10 @@ use witchat_protocol::{
 const MAX_LIVE_BURSTS: usize = 8;
 /// iOS `pttPublicFrameMaxAgeSeconds`: stale live audio is worthless.
 const PUBLIC_VOICE_MAX_AGE_MS: u64 = 30_000;
+/// The NoiseEncrypted v2 frame around a private-file body: v2 header,
+/// sender, recipient, one payload-type byte, and the transport nonce + tag
+/// (`noise.rs` transport framing).
+const ENCRYPTED_PRIVATE_FILE_ENVELOPE: usize = 53;
 
 #[derive(Debug, Clone)]
 pub struct IncomingFile {
@@ -45,11 +50,16 @@ pub struct PrivateFileSend {
 
 impl MeshRouter {
     /// Signed public file for everyone in range (iOS `sendFileBroadcast`).
+    /// `None` also covers a file whose encoded packet cannot be split into
+    /// mesh fragments, so no caller plans a zero-frame send.
     pub fn build_public_file(&self, file: &FilePacket) -> Option<Packet> {
         let mut packet = Packet::new(MessageType::FileTransfer as u8, self.identity.sender_id(), file.encode()?);
         packet.ttl = DEFAULT_TTL;
         packet.version = 2;
-        sign_packet(&mut packet, self.identity.signing_key()).then_some(packet)
+        if !sign_packet(&mut packet, self.identity.signing_key()) || !within_outbound_budget(&packet) {
+            return None;
+        }
+        Some(packet)
     }
 
     /// Seed the receipt dedup window with media ids accepted in earlier runs
@@ -78,6 +88,14 @@ impl MeshRouter {
         let message_id = stable_media_id(&self.local_peer_id(), peer, file.name.as_deref());
         let body = file.encode().ok_or("file is empty or over 1 MiB")?;
         if self.sessions.is_ready(peer) && self.supports_private_media(peer) {
+            // The encrypted frame's size is known before the session is spent
+            // on it, so a file no fragment plan can carry is refused here and
+            // the send nonce stays available for traffic that can go out.
+            let planned = body.len() + ENCRYPTED_PRIVATE_FILE_ENVELOPE;
+            let chunk = chunk_for_link_with_recipient(None, planned, true);
+            if !fits_fragment_budget(planned, Some(chunk)) {
+                return Err("file exceeds the compatible mesh fragment budget".into());
+            }
             let packet = self.encrypt_typed(peer, NoisePayloadType::PrivateFile, &body)?;
             if let Some(id) = message_id.clone().filter(|_| self.dm.receipts_capable.contains(&peer.hex)) {
                 let session = self.dm.session_of.get(&peer.hex).copied().unwrap_or_default();
@@ -94,6 +112,9 @@ impl MeshRouter {
         packet.version = 2;
         if !sign_packet(&mut packet, self.identity.signing_key()) {
             return Err("could not sign the file".into());
+        }
+        if !within_outbound_budget(&packet) {
+            return Err("file exceeds the compatible mesh fragment budget".into());
         }
         Ok(PrivateFileSend { packet, encrypted: false, message_id: None })
     }
@@ -122,15 +143,22 @@ impl MeshRouter {
     /// Public live voice (`MessageType::VoiceFrame`, iOS `handleVoiceFrame`):
     /// broadcast only, fresh, and signed by the sender's announced key.
     /// Rejected frames are not relayed, so spoofed floods cannot amplify.
+    /// Peer liveness updates only after admission, so stale or repeated
+    /// frames never refresh an absent peer.
     pub(crate) fn handle_public_voice(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
         let broadcast = packet.recipient_id.is_none_or(|r| r == [0xFF; 8]);
         let age_ms = now_millis().abs_diff(packet.timestamp);
         let signed = self.peers.get(sender).is_some_and(|p| verify_packet_with(packet, &p.signing_public_key));
-        if !broadcast || age_ms > PUBLIC_VOICE_MAX_AGE_MS || !signed {
+        if packet.is_rsr || !broadcast || age_ms > PUBLIC_VOICE_MAX_AGE_MS || !signed {
             tracing::debug!(sender = %sender.hex, broadcast, age_ms, signed, "voice: public frame rejected");
             self.drop_packet("voice frame rejected");
             return;
         }
+        if !self.mark_seen(packet, &mut out.duplicate) {
+            self.drop_packet("duplicate");
+            return;
+        }
+        self.peers.touch(sender);
         out.relay = self.maybe_relay(packet);
         self.track_burst(sender, &packet.payload, true, out);
     }

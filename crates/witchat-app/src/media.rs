@@ -55,6 +55,12 @@ impl Worker {
         match result {
             Ok((file, packet)) => {
                 let frames = self.router.outbound_frames(&packet).len();
+                if frames == 0 {
+                    return send(
+                        &self.evt_tx,
+                        UiEvent::Error("file exceeds the compatible mesh fragment budget".into()),
+                    );
+                }
                 tracing::info!(bytes = file.content.len(), frames, "file: broadcasting");
                 let id = format!("local-file-{}", uuid::Uuid::new_v4());
                 self.out.send_file(&packet, &id);
@@ -84,6 +90,9 @@ impl Worker {
         match self.router.build_private_file(peer, &file, visible) {
             Ok(sent) => {
                 let frames = self.router.outbound_frames(&sent.packet).len();
+                if frames == 0 {
+                    return send(&self.evt_tx, UiEvent::Error("file exceeds the compatible mesh fragment budget".into()));
+                }
                 tracing::info!(peer = %peer.hex, bytes = file.content.len(), frames, encrypted = sent.encrypted, "file: sending privately");
                 let id = sent.message_id.unwrap_or_else(|| format!("local-file-{}", uuid::Uuid::new_v4()));
                 self.out.send_file(&sent.packet, &id);
@@ -92,13 +101,14 @@ impl Worker {
                     send(&self.evt_tx, UiEvent::Status("file sent signed but NOT end-to-end encrypted".into()));
                 }
             }
-            Err(_) => send(
+            Err(err) if err == "peer has not proven encrypted private media" => send(
                 &self.evt_tx,
                 UiEvent::Error(
                     "this peer has not proven encrypted private media; /sendvisible <path> sends it signed but readable by relays"
                         .into(),
                 ),
             ),
+            Err(err) => send(&self.evt_tx, UiEvent::Error(format!("send file: {err}"))),
         }
     }
 

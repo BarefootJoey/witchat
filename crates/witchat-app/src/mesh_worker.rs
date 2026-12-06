@@ -397,7 +397,10 @@ impl Worker {
     }
 
     /// `ingress`: the link the ingested packet arrived on.
-    fn apply_ingest_from(&mut self, ingest: Ingest, ingress: Option<&str>) {
+    fn apply_ingest_from(&mut self, mut ingest: Ingest, ingress: Option<&str>) {
+        // Drained before the events loop consumes the ingest; the relays
+        // keep their place after the duplicate cancellation below.
+        let relays: Vec<_> = ingest.drain_relays().collect();
         for event in ingest.events {
             let Some(event) = self.through_outbox(event) else { continue };
             match event {
@@ -410,7 +413,7 @@ impl Worker {
                 self.relays.cancel(key);
             }
         }
-        if let Some(relay) = ingest.relay {
+        for relay in relays {
             match ingress {
                 Some(link) => self.schedule_relay(relay, link),
                 None => self.out.send(&relay),

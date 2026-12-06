@@ -90,6 +90,15 @@ impl PeerTable {
         }
     }
 
+    /// The link dropped: liveness is gone until the next admitted frame,
+    /// without waiting out expiry to reach that state.
+    #[cfg(test)]
+    pub(crate) fn mark_disconnected(&mut self, id: &PeerId) {
+        if let Some(peer) = self.peers.get_mut(&id.hex) {
+            peer.connected = false;
+        }
+    }
+
     pub fn get(&self, id: &PeerId) -> Option<&Peer> {
         self.peers.get(&id.hex)
     }

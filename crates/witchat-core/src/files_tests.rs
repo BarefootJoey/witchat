@@ -26,6 +26,29 @@ fn file_events(ingest: &Ingest) -> Vec<IncomingFile> {
         .collect()
 }
 
+/// High-entropy content, so the packet encoder keeps it uncompressed and
+/// wire lengths are exact.
+fn noisy(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect()
+}
+
+fn noisy_jpeg(len: usize) -> FilePacket {
+    let mut content = vec![0xFF, 0xD8, 0xFF];
+    content.extend(noisy(len));
+    FilePacket { name: Some("big.jpg".into()), mime: Some("image/jpeg".into()), content }
+}
+
+/// Content size whose produced packet lands exactly at `target` wire bytes:
+/// the envelope and the payload TLVs stay fixed, so the offset measured on a
+/// one-byte probe holds for every size.
+fn content_for_wire(target: usize, mut probe: impl FnMut(&FilePacket) -> Option<Packet>) -> usize {
+    let small = noisy_jpeg(1);
+    let packet = probe(&small).expect("probe encodes");
+    let envelope = packet.encode(false).unwrap().len() - small.encode().unwrap().len();
+    let payload_tlvs = small.encode().unwrap().len() - 1;
+    target - envelope - payload_tlvs
+}
+
 /// Two routers with a secured Noise session and exchanged peer state.
 fn secured() -> (MeshRouter, MeshRouter) {
     let mut a = MeshRouter::new(Identity::generate("alice"));
@@ -194,28 +217,83 @@ fn public_push_to_talk_needs_a_fresh_signature_and_relays() {
     let a = MeshRouter::new(Identity::generate("alice"));
     let mut b = MeshRouter::new(Identity::generate("bob"));
     b.ingest_packet(a.build_announce().unwrap());
-    let frame = |seq, kind, signed: bool, age_ms: u64| {
+    let frame = |seq, kind, age_ms: u64| {
         let body = VoiceBurst { burst_id: [9; 8], seq, kind }.encode();
         let mut p = Packet::new(MessageType::VoiceFrame as u8, a.identity.sender_id(), body);
         p.ttl = DEFAULT_TTL;
         p.timestamp -= age_ms;
-        if signed {
-            assert!(witchat_crypto::sign_packet(&mut p, a.identity.signing_key()));
-        }
+        assert!(witchat_crypto::sign_packet(&mut p, a.identity.signing_key()));
         p
     };
     let start = BurstKind::Start { codec: witchat_protocol::voice_burst::CODEC_AAC_LC_16K_MONO };
 
-    let forged = b.ingest_packet(frame(0, start.clone(), false, 0));
+    let live = frame(0, start.clone(), 0);
+    let mut forged = live.clone();
+    forged.signature = None;
+    let forged = b.ingest_packet(forged);
     assert!(forged.events.is_empty() && forged.relay.is_none(), "unsigned: dropped, not relayed");
-    let stale = b.ingest_packet(frame(0, start.clone(), true, 60_000));
+    let stale = b.ingest_packet(frame(0, start.clone(), 60_000));
     assert!(stale.events.is_empty() && stale.relay.is_none(), "stale: dropped");
 
-    let live = b.ingest_packet(frame(0, start, true, 0));
-    assert!(live.relay.is_some(), "valid frames flood like fragments");
-    assert!(matches!(&live.events[..], [MeshEvent::VoiceLive { live: true, public: true, .. }]));
-    let end = b.ingest_packet(frame(1, BurstKind::End { total_data_packets: 0, duration_ms: 0 }, true, 0));
+    let accepted = b.ingest_packet(live.clone());
+    assert!(accepted.relay.is_some(), "valid frames flood like fragments");
+    assert!(matches!(&accepted.events[..], [MeshEvent::VoiceLive { live: true, public: true, .. }]));
+    let repeat = b.ingest_packet(live);
+    assert!(repeat.duplicate.is_some() && repeat.relay.is_none() && repeat.events.is_empty());
+    let end = b.ingest_packet(frame(1, BurstKind::End { total_data_packets: 0, duration_ms: 0 }, 0));
     assert!(matches!(&end.events[..], [MeshEvent::VoiceLive { live: false, public: true, .. }]));
+}
+
+#[test]
+fn stale_or_repeated_public_voice_frames_do_not_refresh_liveness() {
+    let a = MeshRouter::new(Identity::generate("alice"));
+    let mut b = MeshRouter::new(Identity::generate("bob"));
+    // Known through a gossip-sync replay: identity learned, not live.
+    let announce = a.build_announce().unwrap();
+    let ann = witchat_protocol::Announcement::decode(&announce.payload).unwrap();
+    let alice = a.local_peer_id();
+    assert!(b.peers.learn_announce(alice.clone(), ann, true));
+    assert!(!b.peers.get(&alice).unwrap().connected, "a replayed announce is not liveness");
+
+    let frame = |seq, age_ms: u64| {
+        let body = VoiceBurst {
+            burst_id: [9; 8],
+            seq,
+            kind: BurstKind::Start { codec: witchat_protocol::voice_burst::CODEC_AAC_LC_16K_MONO },
+        }
+        .encode();
+        let mut p = Packet::new(MessageType::VoiceFrame as u8, a.identity.sender_id(), body);
+        p.ttl = DEFAULT_TTL;
+        p.timestamp -= age_ms;
+        assert!(witchat_crypto::sign_packet(&mut p, a.identity.signing_key()));
+        p
+    };
+
+    let packet = frame(0, 60_000);
+    let stale = b.ingest_packet(packet.clone());
+    assert!(stale.events.is_empty() && stale.relay.is_none());
+    assert!(stale.duplicate.is_none(), "a stale frame is rejected before dedup evidence");
+    assert!(!b.peers.get(&alice).unwrap().connected, "a stale frame is not liveness evidence");
+    let repeat = b.ingest_packet(packet);
+    assert!(repeat.events.is_empty() && repeat.relay.is_none() && repeat.duplicate.is_none());
+    assert!(!b.peers.get(&alice).unwrap().connected, "replayed stale traffic cannot hold a peer online");
+
+    let packet = frame(1, 0);
+    let mut repaired = packet.clone();
+    repaired.is_rsr = true;
+    let replay = b.ingest_packet(repaired);
+    assert!(replay.events.is_empty() && replay.relay.is_none() && replay.duplicate.is_none());
+    assert!(!b.peers.get(&alice).unwrap().connected);
+    let live = b.ingest_packet(packet.clone());
+    assert!(live.relay.is_some(), "an admitted frame still relays");
+    assert!(b.peers.get(&alice).unwrap().connected, "an admitted frame is liveness evidence");
+
+    // The link drops; the same still-fresh frame arrives again.
+    b.peers.mark_disconnected(&alice);
+    let repeat = b.ingest_packet(packet);
+    assert!(repeat.duplicate.is_some(), "the repeat is duplicate evidence");
+    assert!(repeat.events.is_empty() && repeat.relay.is_none());
+    assert!(!b.peers.get(&alice).unwrap().connected, "a duplicate frame is not liveness evidence");
 }
 
 #[test]
@@ -226,6 +304,72 @@ fn visible_fallback_needs_consent() {
     assert!(a.build_private_file(&bob, &gif(), false).is_err());
     let sent = a.build_private_file(&bob, &gif(), true).unwrap();
     assert!(!sent.encrypted && sent.packet.recipient_id.is_some() && sent.packet.signature.is_some());
+}
+
+#[test]
+fn a_public_file_above_the_fragment_budget_is_refused_at_the_boundary() {
+    let a = MeshRouter::new(Identity::generate("alice"));
+    let largest = witchat_protocol::fragment::max_split_wire_bytes();
+    let content = content_for_wire(largest, |f| a.build_public_file(f));
+    let at = a.build_public_file(&noisy_jpeg(content)).expect("largest representable file is accepted");
+    assert_eq!(at.encode(false).unwrap().len(), largest);
+    assert!(a.build_public_file(&noisy_jpeg(content + 1)).is_none(), "one byte more cannot be split");
+}
+
+#[test]
+fn a_visible_file_above_the_fragment_budget_is_refused_at_the_boundary() {
+    let mut a = MeshRouter::new(Identity::generate("alice"));
+    let b = MeshRouter::new(Identity::generate("bob"));
+    let bob = b.local_peer_id();
+    let probe = |file: &FilePacket| a.build_private_file(&bob, file, true).ok().map(|sent| sent.packet);
+    let largest = witchat_protocol::fragment::max_split_wire_bytes();
+    let content = content_for_wire(largest, probe);
+    let sent = a.build_private_file(&bob, &noisy_jpeg(content), true).expect("largest representable file");
+    assert_eq!(sent.packet.encode(false).unwrap().len(), largest);
+    let over = a.build_private_file(&bob, &noisy_jpeg(content + 1), true);
+    assert_eq!(over.unwrap_err(), "file exceeds the compatible mesh fragment budget");
+}
+
+#[test]
+fn an_encrypted_file_above_the_fragment_budget_is_refused_at_the_boundary() {
+    let (mut a, b) = secured();
+    let bob = b.local_peer_id();
+    let probe = |file: &FilePacket| a.build_private_file(&bob, file, false).ok().map(|sent| sent.packet);
+    let largest = witchat_protocol::fragment::max_split_wire_bytes();
+    let content = content_for_wire(largest, probe);
+    let sent = a.build_private_file(&bob, &noisy_jpeg(content), false).expect("largest representable file");
+    assert!(sent.encrypted && sent.packet.encode(false).unwrap().len() == largest);
+    let over = a.build_private_file(&bob, &noisy_jpeg(content + 1), false);
+    assert_eq!(over.unwrap_err(), "file exceeds the compatible mesh fragment budget");
+}
+
+/// The carried send nonce of the first private file after an optional
+/// oversized refusal, and whether that file decrypts on the peer.
+fn next_nonce_after(oversized: bool) -> ([u8; 4], bool) {
+    let (mut a, mut b) = secured();
+    let bob = b.local_peer_id();
+    assert!(a.supports_private_media(&bob));
+    let probe = |file: &FilePacket| a.build_private_file(&bob, file, false).ok().map(|sent| sent.packet);
+    let content = content_for_wire(witchat_protocol::fragment::max_split_wire_bytes(), probe);
+    if oversized {
+        let refused = a.build_private_file(&bob, &noisy_jpeg(content + 1), false);
+        assert_eq!(refused.unwrap_err(), "file exceeds the compatible mesh fragment budget");
+    }
+    let next = a.build_private_file(&bob, &noisy_jpeg(3_000), false).expect("the next file goes out");
+    let delivered = a
+        .outbound_frames(&next.packet)
+        .iter()
+        .flat_map(|frame| b.ingest(frame).events)
+        .any(|e| matches!(e, MeshEvent::FileReceived(_)));
+    (next.packet.payload[..4].try_into().expect("nonce prefix"), delivered)
+}
+
+#[test]
+fn a_refused_private_file_spends_no_session_nonce() {
+    let (after_refusal, delivered) = next_nonce_after(true);
+    assert!(delivered, "the next private file still decrypts on the peer");
+    let (without_refusal, _) = next_nonce_after(false);
+    assert_eq!(after_refusal, without_refusal, "the refusal leaves the session counter untouched");
 }
 
 #[test]
@@ -240,4 +384,19 @@ fn stable_ids_follow_ios_eligibility() {
     assert!(stable_media_id(&a, &b, Some("img_20000101_000000.jpg")).is_none(), "no entropy");
     assert!(stable_media_id(&a, &b, Some("cat.gif")).is_none());
     assert!(stable_media_id(&a, &b, Some("x/img_1_AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.jpg")).is_none());
+}
+
+#[test]
+fn the_pre_encryption_envelope_matches_the_encrypted_frame() {
+    let (mut a, b) = secured();
+    let bob = b.local_peer_id();
+    let file = noisy_jpeg(64);
+    let body = file.encode().unwrap().len();
+    let sent = a.build_private_file(&bob, &file, false).expect("an encrypted private file");
+    assert!(sent.encrypted);
+    assert_eq!(
+        sent.packet.encode(false).unwrap().len() - body,
+        ENCRYPTED_PRIVATE_FILE_ENVELOPE,
+        "the pre-encryption budget must match the frame the session produces"
+    );
 }

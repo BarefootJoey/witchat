@@ -7,11 +7,11 @@
 //! broadcast fragments a 30 s round plus targeted asks for stalled streams.
 
 use crate::router::{Ingest, MeshRouter};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use witchat_protocol::gcs::{self, Membership};
 use witchat_protocol::request_sync::{sync_bit, PUBLIC_MESSAGES};
-use witchat_protocol::{MessageType, Packet, PeerId, PrekeyBundle, RequestSync};
+use witchat_protocol::{Fragment, MessageType, Packet, PeerId, PrekeyBundle, RequestSync};
 
 const MESSAGE_CAP: usize = 256;
 /// iOS `maxMessageAgeSeconds` / `publicMessageMaxAgeSeconds`.
@@ -117,18 +117,18 @@ impl Gossip {
                 }
             }
             Some(MessageType::Fragment) if Self::fresh(packet, now_ms, MAX_AGE_MS) => {
-                if packet.payload.len() > FRAGMENT_BYTES {
+                if packet.retained_payload_bytes() > FRAGMENT_BYTES {
                     return;
                 }
                 let id = gcs::packet_id(packet);
                 if self.fragments.iter().any(|(held, _)| *held == id) {
                     return;
                 }
-                self.fragment_bytes += packet.payload.len();
+                self.fragment_bytes += packet.retained_payload_bytes();
                 self.fragments.push_back((id, clean(packet)));
                 while self.fragments.len() > FRAGMENT_CAP || self.fragment_bytes > FRAGMENT_BYTES {
                     let Some((_, old)) = self.fragments.pop_front() else { break };
-                    self.fragment_bytes -= old.payload.len();
+                    self.fragment_bytes -= old.retained_payload_bytes();
                 }
             }
             _ => {}
@@ -144,10 +144,14 @@ impl Gossip {
         self.messages.retain(|(_, p)| Gossip::fresh(p, now_ms, MAX_AGE_MS));
         self.bundles.retain(|_, p| Gossip::fresh(p, now_ms, BUNDLE_MAX_AGE_MS));
         self.fragments.retain(|(_, p)| Gossip::fresh(p, now_ms, MAX_AGE_MS));
-        self.fragment_bytes = self.fragments.iter().map(|(_, p)| p.payload.len()).sum();
+        self.fragment_bytes = self.fragments.iter().map(|(_, p)| p.retained_payload_bytes()).sum();
     }
 
-    /// Newest first, as the filter trims from the tail.
+    /// Newest first, as the filter trims from the tail. Equal timestamps tie
+    /// on the packet id, so the trimmed filter membership cannot depend on
+    /// hash-map iteration order: which packets a sync filter covers must not
+    /// change between processes, and a false positive must not hide a packet
+    /// only under one ordering.
     fn candidates(&self, now_ms: u64) -> Vec<&Packet> {
         let mut all: Vec<&Packet> = self
             .announces
@@ -155,7 +159,7 @@ impl Gossip {
             .filter(|p| Gossip::fresh(p, now_ms, ANNOUNCE_FRESH_MS))
             .chain(self.messages.iter().map(|(_, p)| p))
             .collect();
-        all.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
+        all.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
         all
     }
 
@@ -168,16 +172,31 @@ impl Gossip {
     pub(crate) fn ask_bundles(&mut self, now_ms: u64) -> RequestSync {
         self.prune(now_ms);
         let mut held: Vec<&Packet> = self.bundles.values().collect();
-        held.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
+        held.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
         request(&held, bundle_types(), false)
     }
 
     /// The fragment round; `ids` narrows it to stalled streams.
-    pub(crate) fn ask_fragments(&mut self, now_ms: u64, ids: Option<Vec<[u8; 8]>>) -> RequestSync {
+    fn ask_fragments(
+        &mut self,
+        now_ms: u64,
+        ids: Option<Vec<[u8; 8]>>,
+        usable: impl Fn(&Packet) -> bool,
+    ) -> RequestSync {
         self.prune(now_ms);
-        let mut held: Vec<&Packet> = self.fragments.iter().map(|(_, p)| p).collect();
-        held.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
-        RequestSync { fragment_ids: ids, ..request(&held, fragment_types(), true) }
+        let mut held: Vec<&Packet> = self
+            .fragments
+            .iter()
+            .map(|(_, p)| p)
+            .filter(|p| {
+                usable(p)
+                    && ids.as_ref().is_none_or(|ids| {
+                        p.payload.get(..8).is_some_and(|stream| ids.iter().any(|id| id[..] == *stream))
+                    })
+            })
+            .collect();
+        held.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
+        RequestSync { fragment_ids: ids, ..request_with_budget(&held, fragment_types(), false, 1024) }
     }
 
     fn may_answer(&mut self, peer: &str, now: Instant) -> bool {
@@ -215,7 +234,33 @@ impl Gossip {
             );
         }
         if req.wants(MessageType::PrekeyBundle) {
-            out.extend(self.bundles.values().filter(|p| !have.might_contain(&gcs::packet_id(p))).cloned());
+            let serving: Vec<&Packet> =
+                self.bundles.values().filter(|p| !have.might_contain(&gcs::packet_id(p))).collect();
+            // A bundle binds only against its owner's announce-bound signing
+            // key (`handle_prekey_bundle` parks one that arrives first), so
+            // the owners of the bundles being served ride along: the filter
+            // can false-positive on exactly that announce, and a bundle sent
+            // without it would sit unbound in the requester's pending set
+            // until the announce's next generation.
+            let mut covered: HashSet<String> = out
+                .iter()
+                .filter(|p| p.type_id == MessageType::Announce as u8)
+                .map(|p| witchat_protocol::hexutil::encode(&p.sender_id))
+                .collect();
+            for packet in &serving {
+                let Some(bundle) = PrekeyBundle::decode(&packet.payload) else { continue };
+                let owner = PeerId::from_noise_public_key(&bundle.noise_static).hex;
+                if covered.contains(&owner) {
+                    continue;
+                }
+                let Some(announce) = self.announces.get(&owner).filter(|p| Gossip::fresh(p, now_ms, ANNOUNCE_FRESH_MS))
+                else {
+                    continue;
+                };
+                covered.insert(owner);
+                out.push(announce.clone());
+            }
+            out.extend(serving.into_iter().cloned());
         }
         if req.wants(MessageType::Fragment) {
             let wanted = |p: &Packet| match &req.fragment_ids {
@@ -237,10 +282,17 @@ impl Gossip {
 /// A request whose filter holds as many of `newest_first` as fit; with
 /// `cursor`, `since` tells the peer to skip anything older than what fit.
 fn request(newest_first: &[&Packet], types: u64, cursor: bool) -> RequestSync {
-    let cap = gcs::estimate_max_elements(GCS_MAX_BYTES, gcs::derive_p(GCS_FPR));
+    request_with_budget(newest_first, types, cursor, GCS_MAX_BYTES)
+}
+
+// The protocol accepts a 1024-byte filter. At P=7 this covers all 600
+// retained fragments, so a capped repair reply cannot be filled by a
+// deterministic omitted tail of already-held pieces.
+fn request_with_budget(newest_first: &[&Packet], types: u64, cursor: bool, budget: usize) -> RequestSync {
+    let cap = gcs::estimate_max_elements(budget, gcs::derive_p(GCS_FPR));
     let included: Vec<&Packet> = newest_first.iter().take(cap).copied().collect();
     let ids: Vec<[u8; 16]> = included.iter().map(|p| gcs::packet_id(p)).collect();
-    let filter = gcs::build(&ids, GCS_MAX_BYTES, GCS_FPR);
+    let filter = gcs::build(&ids, budget, GCS_FPR);
     let since = (cursor && filter.included > 0 && filter.included < newest_first.len())
         .then(|| included[filter.included - 1].timestamp);
     RequestSync { p: filter.p, m: filter.m, data: filter.data, types: Some(types), since, fragment_ids: None }
@@ -309,7 +361,7 @@ impl MeshRouter {
             return None;
         }
         self.gossip.asked_fragments.insert(peer.hex.clone(), now);
-        let ask = self.gossip.ask_fragments(witchat_protocol::packet::now_millis(), None);
+        let ask = self.fragment_request(witchat_protocol::packet::now_millis(), None);
         self.sync_packet(peer, ask)
     }
 
@@ -325,14 +377,18 @@ impl MeshRouter {
         let neighbors: Vec<PeerId> =
             self.diag.neighbors(now).iter().filter_map(|id| PeerId::from_routing_bytes(id)).collect();
         tracing::debug!(streams = stalled.len(), neighbors = neighbors.len(), "sync: asking for stalled fragments");
-        let now_ms = witchat_protocol::packet::now_millis();
-        neighbors
-            .iter()
-            .filter_map(|peer| {
-                let ask = self.gossip.ask_fragments(now_ms, Some(stalled.clone()));
-                self.sync_packet(peer, ask)
+        let ask = self.fragment_request(witchat_protocol::packet::now_millis(), Some(stalled));
+        neighbors.iter().filter_map(|peer| self.sync_packet(peer, ask.clone())).collect()
+    }
+
+    fn fragment_request(&mut self, now_ms: u64, ids: Option<Vec<[u8; 8]>>) -> RequestSync {
+        self.assembler.gc(FRAGMENT_LIFETIME);
+        self.gossip.ask_fragments(now_ms, ids, |packet| {
+            Fragment::decode(&packet.payload).is_some_and(|fragment| {
+                self.assembler.holds_from(packet.sender_id, &fragment)
+                    || self.completed_streams.contains(&(packet.sender_id, fragment.id))
             })
-            .collect()
+        })
     }
 
     pub(crate) fn maybe_request_sync(&mut self, peer: &PeerId) -> Option<Packet> {

@@ -194,7 +194,7 @@ fn chat_message_mentions_and_relay() {
 
 #[test]
 fn fragments_fit_the_link_and_get_fresh_ids() {
-    use witchat_protocol::fragment::{chunk_for_link, MAX_FRAGMENTS};
+    use witchat_protocol::fragment::{chunk_for_link, chunk_for_link_with_recipient, MAX_FRAGMENTS};
     let mut packet = Packet::new(
         MessageType::NoiseEncrypted as u8,
         sender("0011223344556677"),
@@ -205,17 +205,19 @@ fn fragments_fit_the_link_and_get_fresh_ids() {
     packet.timestamp = 1;
     packet.ttl = 7;
     let full = packet.encode(false).unwrap().len();
-    let chunk = chunk_for_link(Some(244), full);
+    let chunk = chunk_for_link_with_recipient(Some(244), full, true);
+    assert_eq!(chunk_for_link(Some(244), full), chunk + 8, "broadcast fragments omit the recipient");
+    assert_eq!(chunk_for_link(Some(44), 256), 64, "the legacy planner retains its minimum chunk");
     let parts = split_packet(&packet, Some(chunk)).unwrap();
     assert!(parts.iter().all(|p| p.encode(false).unwrap().len() <= 244));
 
     let again = split_packet(&packet, Some(chunk)).unwrap();
     assert_ne!(parts[0].payload[..8], again[0].payload[..8], "fragment ids are per packet");
 
-    assert_eq!(chunk_for_link(None, full), 469, "unknown MTU keeps the iOS default");
-    assert_eq!(chunk_for_link(Some(1_000), full), 469, "never above the default");
+    assert_eq!(chunk_for_link_with_recipient(None, full, true), 469, "unknown MTU keeps the iOS default");
+    assert_eq!(chunk_for_link_with_recipient(Some(1_000), full, true), 469, "never above the default");
     let huge: usize = 1_000_000;
-    assert!(huge.div_ceil(chunk_for_link(Some(244), huge)) <= MAX_FRAGMENTS);
+    assert!(huge.div_ceil(chunk_for_link_with_recipient(Some(244), huge, true)) <= MAX_FRAGMENTS);
 }
 
 #[test]

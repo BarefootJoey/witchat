@@ -34,7 +34,12 @@ pub struct PrekeyState {
     pub local: Option<LocalPrekeys>,
     pub bundles: BundleStore,
     last_sent: Option<Instant>,
-    pending: HashMap<String, Packet>,
+    pending: HashMap<String, PendingBundle>,
+}
+
+struct PendingBundle {
+    packet: Packet,
+    generated_at: u64,
 }
 
 impl MeshRouter {
@@ -76,7 +81,6 @@ impl MeshRouter {
     }
 
     pub(crate) fn handle_prekey_bundle(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
-        out.relay = self.maybe_relay(packet);
         let Some(bundle) = PrekeyBundle::decode(&packet.payload) else {
             self.drop_packet("prekey bundle undecodable");
             return;
@@ -89,21 +93,51 @@ impl MeshRouter {
             return;
         }
         match self.bound_signing_key(sender, &bundle.noise_static) {
-            Some(key) => self.ingest_bundle(&bundle, packet, &key),
+            Some(key) => {
+                out.accepted = self.ingest_bundle(&bundle, packet, &key);
+                // A sync response carries `ttl = 0` and can never be relayed.
+                // Marking it seen would make the first live copy look like a
+                // duplicate, and a live copy seen first would let the
+                // historical one cancel its pending relay.
+                if out.accepted && !packet.is_rsr && self.mark_seen(packet, &mut out.duplicate) {
+                    self.peers.touch(sender);
+                    out.relay = self.maybe_relay(packet);
+                }
+            }
             None if self.prekeys.pending.contains_key(&sender.hex) || self.prekeys.pending.len() < PENDING_CAP => {
-                tracing::debug!(owner = %sender.hex, "prekeys: bundle waits for a verified announce");
-                self.prekeys.pending.insert(sender.hex.clone(), packet.clone());
+                // Order publications by generation. At the same generation
+                // prefer a live copy, which can relay once it is verified.
+                let supersedes = self.prekeys.pending.get(&sender.hex).is_none_or(|parked| {
+                    (bundle.generated_at, !packet.is_rsr) > (parked.generated_at, !parked.packet.is_rsr)
+                });
+                if supersedes {
+                    tracing::debug!(owner = %sender.hex, "prekeys: bundle waits for a verified announce");
+                    self.prekeys.pending.insert(
+                        sender.hex.clone(),
+                        PendingBundle { packet: packet.clone(), generated_at: bundle.generated_at },
+                    );
+                }
             }
             None => self.drop_packet("prekey bundle unbound"),
         }
     }
 
     /// A verified announce from `owner` landed; retry its waiting bundle.
-    pub(crate) fn drain_prekey_bundle(&mut self, owner: &PeerId) {
-        let Some(packet) = self.prekeys.pending.remove(&owner.hex) else { return };
+    pub(crate) fn drain_prekey_bundle(&mut self, owner: &PeerId, out: &mut Ingest) {
+        let Some(PendingBundle { packet, .. }) = self.prekeys.pending.remove(&owner.hex) else { return };
         let Some(bundle) = PrekeyBundle::decode(&packet.payload) else { return };
-        if let Some(key) = self.bound_signing_key(owner, &bundle.noise_static) {
-            self.ingest_bundle(&bundle, &packet, &key);
+        let Some(key) = self.bound_signing_key(owner, &bundle.noise_static) else { return };
+        if !self.ingest_bundle(&bundle, &packet, &key) {
+            return;
+        }
+        // The parked copy is verified now, so a peer that can only hear us
+        // still gets the publication. It rides `out.relays` so the worker
+        // schedules it like any relay: the announce that verified it owns
+        // `out.relay`; historical copies stay out of the relay path.
+        if !packet.is_rsr && self.mark_seen(&packet, &mut out.duplicate) {
+            if let Some(relay) = self.maybe_relay(&packet) {
+                out.relays.push(relay);
+            }
         }
     }
 
@@ -115,10 +149,10 @@ impl MeshRouter {
 
     /// Both the bundle and the packet (which covers sender and timestamp)
     /// must verify, so a bundle cannot be replayed under a new timestamp.
-    fn ingest_bundle(&mut self, bundle: &PrekeyBundle, packet: &Packet, signing_key: &[u8]) {
+    fn ingest_bundle(&mut self, bundle: &PrekeyBundle, packet: &Packet, signing_key: &[u8]) -> bool {
         if !prekey::verify_bundle(bundle, signing_key) || !verify_packet_with(packet, signing_key) {
             self.drop_packet("prekey bundle bad signature");
-            return;
+            return false;
         }
         let now = now_millis();
         if self.prekeys.bundles.ingest(bundle, now) {
@@ -129,6 +163,7 @@ impl MeshRouter {
             );
         }
         self.gossip.seen(packet, now);
+        true
     }
 
     /// The prekey to seal `message_id` for `recipient` with. A peer we see

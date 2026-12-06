@@ -125,6 +125,35 @@ fn fragments_of(packet: &Packet) -> Vec<Packet> {
 }
 
 #[test]
+fn rejected_reconstruction_does_not_reserve_the_stream() {
+    let mut receiver = MeshRouter::new(Identity::generate("receiver"));
+    let sender = MeshRouter::new(Identity::generate("sender"));
+    let piece = |inner: Packet| {
+        let fragment = Fragment {
+            id: [7; 8],
+            index: 0,
+            total: 1,
+            original_type: inner.type_id,
+            data: inner.encode(false).unwrap(),
+        };
+        Packet::new(MessageType::Fragment as u8, inner.sender_id, fragment.encode())
+    };
+    let now = now_millis();
+    let rejected = receiver.ingest_packet(piece(message(&sender, "", now)));
+    assert!(rejected.events.is_empty());
+    assert!(rejected.relay.is_none());
+    assert!(receiver.completed_streams.is_empty());
+
+    let valid = piece(message(&sender, "restored", now));
+    let accepted = receiver.ingest_packet(valid.clone());
+    assert!(
+        matches!(accepted.events.as_slice(), [crate::events::MeshEvent::PublicMessage(line)] if line.content == "restored")
+    );
+    assert_eq!(receiver.completed_streams.len(), 1);
+    assert!(receiver.ingest_packet(valid).events.is_empty());
+}
+
+#[test]
 fn holds_broadcast_fragments_within_budget() {
     let mut holder = MeshRouter::new(Identity::generate("holder"));
     let alice = MeshRouter::new(Identity::generate("alice"));
@@ -154,8 +183,21 @@ fn a_stalled_public_packet_is_completed_by_a_neighbor() {
     let mut holder = MeshRouter::new(Identity::generate("holder"));
     let mut asker = MeshRouter::new(Identity::generate("asker"));
     let alice = MeshRouter::new(Identity::generate("alice"));
-    let pieces = fragments_of(&message(&alice, &noise(301), now_millis()));
+    let mut pieces = fragments_of(&message(&alice, &noise(301), now_millis()));
     assert!(pieces.len() > 2);
+    // Select a fixture where the Golomb filter can distinguish the missing
+    // piece. Vary only the stream ID, leaving the signed message intact.
+    let stream = (0_u64..256)
+        .map(u64::to_be_bytes)
+        .find(|stream| {
+            for piece in &mut pieces {
+                piece.payload[..stream.len()].copy_from_slice(stream);
+            }
+            let held: Vec<_> = pieces[1..].iter().map(gcs::packet_id).collect();
+            let filter = gcs::build(&held, GCS_MAX_BYTES, GCS_FPR);
+            !Membership::new(filter.p, filter.m, &filter.data).might_contain(&gcs::packet_id(&pieces[0]))
+        })
+        .expect("a stream with a distinguishable missing fragment");
     for piece in &pieces {
         holder.ingest_packet(piece.clone());
     }
@@ -165,18 +207,70 @@ fn a_stalled_public_packet_is_completed_by_a_neighbor() {
 
     let later = Instant::now() + FRAGMENT_STALL;
     let stalled = asker.assembler.stalled_broadcast(FRAGMENT_STALL, FRAGMENT_RETRY, later);
-    assert_eq!(stalled.len(), 1);
-    let ask = asker.gossip.ask_fragments(now_millis(), Some(stalled));
+    assert_eq!(stalled, [stream]);
+    let ask = asker.fragment_request(now_millis(), Some(stalled));
     assert_eq!(ask.types, Some(1 << 5));
+    assert_eq!(ask.fragment_ids.as_deref(), Some(&[stream][..]));
     let ask = asker.sync_packet(&holder.local_peer_id(), ask).unwrap();
     let mut out = Ingest::default();
     holder.handle_request_sync(&asker.local_peer_id(), &ask, &mut out);
     let replies: Vec<Packet> = out.outbox.into_iter().filter(|p| p.type_id == MessageType::Fragment as u8).collect();
     assert_eq!(replies.len(), 1, "only the piece the asker lacks");
+    assert_eq!(replies[0].payload, pieces[0].payload);
     assert!(replies[0].is_rsr);
 
     let done = asker.ingest_packet(replies[0].clone());
     assert!(done.events.iter().any(|e| matches!(e, crate::events::MeshEvent::PublicMessage(_))));
+}
+
+#[test]
+fn a_repair_can_rebuild_an_expired_fragment_assembly() {
+    let mut receiver = MeshRouter::new(Identity::generate("receiver"));
+    let sender = MeshRouter::new(Identity::generate("sender"));
+    let packet = message(&sender, &noise(301), now_millis());
+    let pieces = fragments_of(&packet);
+    assert!(pieces.len() > 1);
+    let mut holder = MeshRouter::new(Identity::generate("holder"));
+    for piece in &pieces {
+        holder.ingest_packet(piece.clone());
+    }
+    receiver.ingest_packet(pieces[0].clone());
+    let live = receiver.fragment_request(now_millis(), None);
+    assert!(Membership::new(live.p, live.m, &live.data).might_contain(&gcs::packet_id(&pieces[0])));
+    receiver.assembler.gc(Duration::ZERO);
+    let expired = receiver.fragment_request(now_millis(), None);
+    assert!(expired.data.is_empty(), "a cached piece cannot stand in for an expired assembly");
+    let ask = receiver.sync_packet(&holder.local_peer_id(), expired).unwrap();
+    let mut out = Ingest::default();
+    holder.handle_request_sync(&receiver.local_peer_id(), &ask, &mut out);
+    let replies: Vec<_> = out.outbox.into_iter().filter(|p| p.type_id == MessageType::Fragment as u8).collect();
+    assert_eq!(replies.len(), pieces.len());
+    let mut received = 0;
+    for piece in replies {
+        received += receiver
+            .ingest_packet(piece)
+            .events
+            .iter()
+            .filter(|event| matches!(event, crate::events::MeshEvent::PublicMessage(_)))
+            .count();
+    }
+    assert_eq!(received, 1);
+    for (index, piece) in pieces.iter().enumerate() {
+        assert!(!receiver
+            .ingest_packet(piece.clone())
+            .events
+            .iter()
+            .any(|event| matches!(event, crate::events::MeshEvent::PublicMessage(_))));
+        if index == 0 {
+            let duplicate = Fragment::decode(&piece.payload).unwrap();
+            assert!(!receiver.assembler.holds_from(piece.sender_id, &duplicate));
+        }
+    }
+    let duplicate = Fragment::decode(&pieces[0].payload).unwrap();
+    assert!(
+        !receiver.assembler.holds_from(pieces[0].sender_id, &duplicate),
+        "completed streams cannot reopen an assembly"
+    );
 }
 
 #[test]
@@ -196,4 +290,51 @@ fn the_fragment_filter_overrides_since_and_unknown_streams_get_nothing() {
     assert!(holder.gossip.answer(&by_time, now_millis()).is_empty());
     let other = RequestSync { types, fragment_ids: Some(vec![[0; 8]]), ..RequestSync::empty_ask() };
     assert!(holder.gossip.answer(&other, now_millis()).is_empty());
+}
+
+#[test]
+fn fragment_filter_covers_every_retained_piece_and_excludes_unrelated_streams() {
+    let now = now_millis();
+    let mut cache = Gossip::default();
+    let mut retained = Vec::new();
+    for i in 0..FRAGMENT_CAP {
+        let stream = if i < 256 { [1; 8] } else { [2; 8] };
+        let fragment = Fragment {
+            id: stream,
+            index: (i % 256) as u16,
+            total: 256,
+            original_type: MessageType::Message as u8,
+            data: (i as u16).to_be_bytes().to_vec(),
+        };
+        let mut packet = Packet::new(MessageType::Fragment as u8, [3; 8], fragment.encode());
+        packet.timestamp = now;
+        cache.seen(&packet, now);
+        retained.push(packet);
+    }
+    let all = cache.ask_fragments(now, None, |_| true);
+    let have = Membership::new(all.p, all.m, &all.data);
+    assert!(retained.iter().all(|p| have.might_contain(&gcs::packet_id(p))));
+    assert!(all.data.len() <= 1024);
+    let targeted = cache.ask_fragments(now, Some(vec![[1; 8]]), |_| true);
+    let have = Membership::new(targeted.p, targeted.m, &targeted.data);
+    assert!(retained[..256].iter().all(|p| have.might_contain(&gcs::packet_id(p))));
+    assert_eq!(targeted.fragment_ids, Some(vec![[1; 8]]));
+    assert!(targeted.data.len() < all.data.len());
+}
+
+#[test]
+fn a_full_fragment_ask_roundtrips_within_the_request_packet_limit() {
+    // A saturated filter (the 1024-byte budget) plus the maximum id list
+    // (60 ids of 16 hex chars plus separators) stays far inside
+    // `max_payload_bytes(RequestSync)`, so neither the filter nor the ids
+    // can crowd the other out of the packet.
+    let ids: Vec<[u8; 8]> = (0..witchat_protocol::request_sync::MAX_FRAGMENT_IDS as u8).map(|i| [i; 8]).collect();
+    let ask = RequestSync { data: vec![0xA5; 1024], fragment_ids: Some(ids), ..RequestSync::empty_ask() };
+    let mut packet = Packet::new(MessageType::RequestSync as u8, [1; 8], ask.encode());
+    packet.version = 2;
+    let frame = packet.encode(false).expect("the full ask fits a packet");
+    let decoded = Packet::decode(&frame).expect("the frame decodes");
+    let back = RequestSync::decode(&decoded.payload).expect("the ask decodes");
+    assert_eq!(back.data, ask.data);
+    assert_eq!(back.fragment_ids, ask.fragment_ids);
 }
