@@ -20,21 +20,12 @@ fn sender(hex8: &str) -> [u8; 8] {
 
 #[test]
 fn v1_packet_roundtrip() {
-    let packet = Packet {
-        version: 1,
-        type_id: MessageType::Announce as u8,
-        sender_id: sender("0102030405060708"),
-        recipient_id: None,
-        timestamp: 1_720_000_000_000,
-        payload: b"test payload".to_vec(),
-        signature: None,
-        ttl: 3,
-        route: None,
-        is_rsr: false,
-    };
+    let mut packet = Packet::new(MessageType::Announce as u8, sender("0102030405060708"), b"test payload".to_vec());
+    packet.timestamp = 1_720_000_000_000;
+    packet.ttl = 3;
     let encoded = packet.encode(true).expect("encode");
     let decoded = Packet::decode(&encoded).expect("decode");
-    assert_eq!(decoded.type_id, packet.type_id);
+    assert_eq!(decoded, packet);
     assert_eq!(decoded.ttl, packet.ttl);
     assert_eq!(decoded.timestamp, packet.timestamp);
     assert_eq!(decoded.payload, packet.payload);
@@ -68,18 +59,12 @@ fn packet_with_signature() {
 #[test]
 fn v2_route_roundtrip() {
     let route = [sender("0102030405060708"), sender("1112131415161718"), sender("2122232425262728")];
-    let packet = Packet {
-        version: 2,
-        type_id: 0x01,
-        sender_id: route[0],
-        recipient_id: Some(route[2]),
-        timestamp: 1_720_000_000_000,
-        payload: b"route-test".to_vec(),
-        signature: None,
-        ttl: 6,
-        route: Some(route.to_vec()),
-        is_rsr: false,
-    };
+    let mut packet = Packet::new(0x01, route[0], b"route-test".to_vec());
+    packet.version = 2;
+    packet.recipient_id = Some(route[2]);
+    packet.timestamp = 1_720_000_000_000;
+    packet.ttl = 6;
+    packet.route = Some(route.to_vec());
     let encoded = packet.encode(false).unwrap();
     assert_ne!(encoded[FLAGS_OFFSET] & FLAG_HAS_ROUTE, 0);
     let decoded = Packet::decode(&encoded).unwrap();
@@ -90,18 +75,11 @@ fn v2_route_roundtrip() {
 #[test]
 fn v1_packet_ignores_route_on_encode() {
     let route = [sender("0102030405060708"), sender("1112131415161718")];
-    let packet = Packet {
-        version: 1,
-        type_id: 0x01,
-        sender_id: route[0],
-        recipient_id: Some(route[1]),
-        timestamp: 1_720_000_000_000,
-        payload: b"v1-no-route".to_vec(),
-        signature: None,
-        ttl: 6,
-        route: Some(route.to_vec()),
-        is_rsr: false,
-    };
+    let mut packet = Packet::new(0x01, route[0], b"v1-no-route".to_vec());
+    packet.recipient_id = Some(route[1]);
+    packet.timestamp = 1_720_000_000_000;
+    packet.ttl = 6;
+    packet.route = Some(route.to_vec());
     let encoded = packet.encode(false).unwrap();
     assert_eq!(encoded[FLAGS_OFFSET] & FLAG_HAS_ROUTE, 0);
     let decoded = Packet::decode(&encoded).unwrap();
@@ -217,18 +195,15 @@ fn chat_message_mentions_and_relay() {
 #[test]
 fn fragments_fit_the_link_and_get_fresh_ids() {
     use witchat_protocol::fragment::{chunk_for_link, MAX_FRAGMENTS};
-    let packet = Packet {
-        version: 2,
-        type_id: MessageType::NoiseEncrypted as u8,
-        sender_id: sender("0011223344556677"),
-        recipient_id: Some(sender("8899aabbccddeeff")),
-        timestamp: 1,
-        payload: (0..20_000u32).map(|i| (i % 253) as u8).collect(),
-        signature: None,
-        ttl: 7,
-        route: None,
-        is_rsr: false,
-    };
+    let mut packet = Packet::new(
+        MessageType::NoiseEncrypted as u8,
+        sender("0011223344556677"),
+        (0..20_000u32).map(|i| (i % 253) as u8).collect(),
+    );
+    packet.version = 2;
+    packet.recipient_id = Some(sender("8899aabbccddeeff"));
+    packet.timestamp = 1;
+    packet.ttl = 7;
     let full = packet.encode(false).unwrap().len();
     let chunk = chunk_for_link(Some(244), full);
     let parts = split_packet(&packet, Some(chunk)).unwrap();
@@ -246,18 +221,9 @@ fn fragments_fit_the_link_and_get_fresh_ids() {
 #[test]
 fn fragment_split_and_reassemble() {
     let payload: Vec<u8> = (0..900).map(|i| (i % 251) as u8).collect();
-    let packet = Packet {
-        version: 1,
-        type_id: MessageType::Message as u8,
-        sender_id: sender("0011223344556677"),
-        recipient_id: None,
-        timestamp: 0x0102030405,
-        payload,
-        signature: None,
-        ttl: 3,
-        route: None,
-        is_rsr: false,
-    };
+    let mut packet = Packet::new(MessageType::Message as u8, sender("0011223344556677"), payload);
+    packet.timestamp = 0x0102030405;
+    packet.ttl = 3;
     let parts = split_packet(&packet, Some(128)).unwrap();
     assert!(parts.len() > 1);
     let mut assembler = FragmentAssembler::new();
@@ -304,21 +270,41 @@ fn decode_rejects_truncated_header() {
 #[test]
 fn compressed_payload_roundtrip() {
     let payload = b"compress-me".repeat(150);
-    let packet = Packet {
-        version: 2,
-        type_id: 0x03,
-        sender_id: sender("0101010101010101"),
-        recipient_id: Some(sender("0202020202020202")),
-        timestamp: 1_740_000_000_000,
-        payload: payload.clone(),
-        signature: None,
-        ttl: 7,
-        route: Some(vec![sender("0101010101010101"), sender("0202020202020202")]),
-        is_rsr: false,
-    };
+    let mut packet = Packet::new(0x03, sender("0101010101010101"), payload.clone());
+    packet.version = 2;
+    packet.recipient_id = Some(sender("0202020202020202"));
+    packet.timestamp = 1_740_000_000_000;
+    packet.ttl = 7;
+    packet.route = Some(vec![sender("0101010101010101"), sender("0202020202020202")]);
     let encoded = packet.encode(false).unwrap();
     let decoded = Packet::decode(&encoded).unwrap();
     assert_eq!(decoded.payload, payload);
+}
+
+#[test]
+fn decoded_compressed_wire_form_is_invalidated_by_payload_edit() {
+    let packet = Packet::new(0x03, [1; 8], b"compress-me".repeat(150));
+    let encoded = packet.encode(false).unwrap();
+    let mut decoded = Packet::decode(&encoded).unwrap();
+    assert_ne!(decoded.encode(false).unwrap()[FLAGS_OFFSET] & FLAG_IS_COMPRESSED, 0);
+    assert_eq!(decoded.encode(false).unwrap(), encoded);
+    decoded.payload[0] = b'X';
+    let changed = decoded.encode(false).unwrap();
+    assert_ne!(changed, encoded);
+    assert_eq!(Packet::decode(&changed).unwrap().payload, decoded.payload);
+}
+
+#[test]
+fn decoded_compressed_size_must_fit_the_selected_wire_version() {
+    let mut packet =
+        Packet::new(MessageType::FileTransfer as u8, [1; 8], (0..70_000).map(|i| (i % 127) as u8).collect());
+    packet.version = 2;
+    let mut decoded = Packet::decode(&packet.encode(false).unwrap()).unwrap();
+    assert_ne!(decoded.encode(false).unwrap()[FLAGS_OFFSET] & FLAG_IS_COMPRESSED, 0);
+    decoded.ttl -= 1;
+    assert_eq!(Packet::decode(&decoded.encode(false).unwrap()).unwrap().payload, packet.payload);
+    decoded.version = 1;
+    assert!(decoded.encode(false).is_none());
 }
 
 #[test]
