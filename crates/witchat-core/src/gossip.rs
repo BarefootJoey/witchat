@@ -216,15 +216,40 @@ impl Gossip {
     pub(crate) fn answer(&mut self, req: &RequestSync, now_ms: u64) -> Vec<Packet> {
         self.prune(now_ms);
         let have = Membership::new(req.p, req.m, &req.data);
-        let mut out = Vec::new();
-        if req.wants(MessageType::Announce) {
-            out.extend(
-                self.announces
-                    .values()
-                    .filter(|p| Gossip::fresh(p, now_ms, ANNOUNCE_FRESH_MS) && !have.might_contain(&gcs::packet_id(p)))
-                    .cloned(),
-            );
+        let mut announces: Vec<&Packet> = if req.wants(MessageType::Announce) {
+            self.announces
+                .values()
+                .filter(|p| Gossip::fresh(p, now_ms, ANNOUNCE_FRESH_MS) && !have.might_contain(&gcs::packet_id(p)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut bundles: Vec<&Packet> = if req.wants(MessageType::PrekeyBundle) {
+            self.bundles.values().filter(|p| !have.might_contain(&gcs::packet_id(p))).collect()
+        } else {
+            Vec::new()
+        };
+        if !bundles.is_empty() {
+            // A bundle needs its owner's verified announce. Include a fresh
+            // announce even when the request filter claims it is already held.
+            let mut covered: HashSet<_> = announces.iter().map(|p| p.sender_id).collect();
+            for packet in &bundles {
+                let Some(bundle) = PrekeyBundle::decode(&packet.payload) else { continue };
+                let owner = PeerId::from_noise_public_key(&bundle.noise_static);
+                let Some(announce) =
+                    self.announces.get(&owner.hex).filter(|p| Gossip::fresh(p, now_ms, ANNOUNCE_FRESH_MS))
+                else {
+                    continue;
+                };
+                if covered.insert(announce.sender_id) {
+                    announces.push(announce);
+                }
+            }
         }
+        let reply_order = |p: &&Packet| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p));
+        announces.sort_unstable_by_key(reply_order);
+        bundles.sort_unstable_by_key(reply_order);
+        let mut out: Vec<Packet> = announces.into_iter().cloned().collect();
         if req.wants(MessageType::Message) {
             out.extend(
                 self.messages
@@ -233,35 +258,7 @@ impl Gossip {
                     .map(|(_, p)| p.clone()),
             );
         }
-        if req.wants(MessageType::PrekeyBundle) {
-            let serving: Vec<&Packet> =
-                self.bundles.values().filter(|p| !have.might_contain(&gcs::packet_id(p))).collect();
-            // A bundle binds only against its owner's announce-bound signing
-            // key (`handle_prekey_bundle` parks one that arrives first), so
-            // the owners of the bundles being served ride along: the filter
-            // can false-positive on exactly that announce, and a bundle sent
-            // without it would sit unbound in the requester's pending set
-            // until the announce's next generation.
-            let mut covered: HashSet<String> = out
-                .iter()
-                .filter(|p| p.type_id == MessageType::Announce as u8)
-                .map(|p| witchat_protocol::hexutil::encode(&p.sender_id))
-                .collect();
-            for packet in &serving {
-                let Some(bundle) = PrekeyBundle::decode(&packet.payload) else { continue };
-                let owner = PeerId::from_noise_public_key(&bundle.noise_static).hex;
-                if covered.contains(&owner) {
-                    continue;
-                }
-                let Some(announce) = self.announces.get(&owner).filter(|p| Gossip::fresh(p, now_ms, ANNOUNCE_FRESH_MS))
-                else {
-                    continue;
-                };
-                covered.insert(owner);
-                out.push(announce.clone());
-            }
-            out.extend(serving.into_iter().cloned());
-        }
+        out.extend(bundles.into_iter().cloned());
         if req.wants(MessageType::Fragment) {
             let wanted = |p: &Packet| match &req.fragment_ids {
                 Some(ids) => p.payload.get(..8).is_some_and(|stream| ids.iter().any(|id| id[..] == *stream)),

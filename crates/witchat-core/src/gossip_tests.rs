@@ -338,3 +338,53 @@ fn a_full_fragment_ask_roundtrips_within_the_request_packet_limit() {
     assert_eq!(back.data, ask.data);
     assert_eq!(back.fragment_ids, ask.fragment_ids);
 }
+
+#[test]
+fn an_answer_names_its_announces_and_bundles_newest_first() {
+    use witchat_protocol::PrekeyBundle;
+
+    let mut holder = MeshRouter::new(Identity::generate("holder"));
+    let now = now_millis();
+    let mut routers = Vec::new();
+    for k in 0..12u64 {
+        let router = MeshRouter::new(Identity::generate(format!("peer{k}")));
+        let mut announce = router.build_announce().unwrap();
+        announce.timestamp = now - 1_000 * (k + 1);
+        holder.remember_public(&announce);
+        routers.push(router);
+    }
+    let served = holder.gossip.answer(&RequestSync::empty_ask(), now);
+    let announces: Vec<u64> =
+        served.iter().filter(|p| p.type_id == MessageType::Announce as u8).map(|p| p.timestamp).collect();
+    assert_eq!(announces.len(), 12);
+    let mut newest_first = announces.clone();
+    newest_first.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(announces, newest_first, "announces are served newest first");
+    // Distinct owners, so every bundle serves; the owner's Noise key is
+    // what the ride-along announce lookup matches on.
+    for (k, router) in routers.iter().enumerate() {
+        let bundle = PrekeyBundle {
+            noise_static: router.identity.noise_public(),
+            prekeys: vec![witchat_protocol::Prekey { id: 1, public: [k as u8; 32] }],
+            generated_at: 0,
+            signature: [0; 64],
+        };
+        let mut packet =
+            Packet::new(MessageType::PrekeyBundle as u8, router.identity.sender_id(), bundle.encode().unwrap());
+        // Order bundle generations opposite to the announce timestamps.
+        packet.timestamp = now - 1_000 * (routers.len() - k) as u64;
+        holder.gossip.bundles.insert(router.identity.noise_public(), packet);
+    }
+    let req = RequestSync { types: Some(bundle_types()), ..RequestSync::empty_ask() };
+    let served = holder.gossip.answer(&req, now);
+    assert_eq!(served.len(), 24);
+    assert!(served[..12].iter().all(|p| p.type_id == MessageType::Announce as u8));
+    let riding_announces: Vec<_> = served[..12].iter().map(|p| p.timestamp).collect();
+    assert_eq!(riding_announces, announces, "owner announces are served newest first as well");
+    let bundles: Vec<u64> =
+        served.iter().filter(|p| p.type_id == MessageType::PrekeyBundle as u8).map(|p| p.timestamp).collect();
+    assert_eq!(bundles.len(), 12);
+    let mut newest_first = bundles.clone();
+    newest_first.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(bundles, newest_first, "bundles are served newest first");
+}
