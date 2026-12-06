@@ -297,6 +297,43 @@ fn stale_or_repeated_public_voice_frames_do_not_refresh_liveness() {
 }
 
 #[test]
+fn a_malformed_public_voice_body_is_not_liveness_or_relay_evidence() {
+    let a = MeshRouter::new(Identity::generate("alice"));
+    let mut b = MeshRouter::new(Identity::generate("bob"));
+    let alice = a.local_peer_id();
+    // Known through a gossip-sync replay: identity learned, not live.
+    let announce = a.build_announce().unwrap();
+    let ann = witchat_protocol::Announcement::decode(&announce.payload).unwrap();
+    assert!(b.peers.learn_announce(alice.clone(), ann, true));
+    assert!(!b.peers.get(&alice).unwrap().connected, "a replayed announce is not liveness");
+    let frame = |body: Vec<u8>| {
+        let mut p = Packet::new(MessageType::VoiceFrame as u8, a.identity.sender_id(), body);
+        p.ttl = DEFAULT_TTL;
+        assert!(witchat_crypto::sign_packet(&mut p, a.identity.signing_key()));
+        p
+    };
+    // A fresh, signed, broadcast frame whose body is not a VoiceBurst.
+    let bad_packet = frame(vec![0xFF; 12]);
+    let malformed = b.ingest_packet(bad_packet.clone());
+    let repeated = b.ingest_packet(bad_packet);
+    assert!(repeated.duplicate.is_none(), "a malformed body does not claim a dedup entry");
+    assert!(malformed.events.is_empty(), "no VoiceLive event for a malformed body");
+    assert!(malformed.relay.is_none(), "a malformed body is not a relay candidate");
+    assert!(!b.peers.get(&alice).unwrap().connected, "a malformed body is not liveness evidence");
+    assert_eq!(b.dm.live_bursts.len(), 0);
+    // A well-formed body on the same path still relays and reports liveness.
+    let good = VoiceBurst {
+        burst_id: [3; 8],
+        seq: 0,
+        kind: BurstKind::Start { codec: witchat_protocol::voice_burst::CODEC_AAC_LC_16K_MONO },
+    }
+    .encode();
+    let admitted = b.ingest_packet(frame(good));
+    assert!(admitted.relay.is_some());
+    assert!(b.peers.get(&alice).unwrap().connected, "an admitted frame is liveness evidence");
+}
+
+#[test]
 fn visible_fallback_needs_consent() {
     let mut a = MeshRouter::new(Identity::generate("alice"));
     let b = MeshRouter::new(Identity::generate("bob"));

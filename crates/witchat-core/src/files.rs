@@ -141,10 +141,10 @@ impl MeshRouter {
     }
 
     /// Public live voice (`MessageType::VoiceFrame`, iOS `handleVoiceFrame`):
-    /// broadcast only, fresh, and signed by the sender's announced key.
-    /// Rejected frames are not relayed, so spoofed floods cannot amplify.
-    /// Peer liveness updates only after admission, so stale or repeated
-    /// frames never refresh an absent peer.
+    /// broadcast only, fresh, signed by the sender's announced key, and a
+    /// decodable burst. Rejected frames are not relayed, so spoofed floods
+    /// cannot amplify. Peer liveness updates only after full admission, so
+    /// stale, repeated, or malformed frames never refresh an absent peer.
     pub(crate) fn handle_public_voice(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
         let broadcast = packet.recipient_id.is_none_or(|r| r == [0xFF; 8]);
         let age_ms = now_millis().abs_diff(packet.timestamp);
@@ -154,13 +154,20 @@ impl MeshRouter {
             self.drop_packet("voice frame rejected");
             return;
         }
+        // Decode before any side effect: a malformed body is neither a
+        // liveness observation nor a relay candidate.
+        let Some(burst) = VoiceBurst::decode(&packet.payload) else {
+            tracing::debug!(sender = %sender.hex, bytes = packet.payload.len(), "voice: malformed burst packet");
+            self.drop_packet("voice burst malformed");
+            return;
+        };
         if !self.mark_seen(packet, &mut out.duplicate) {
             self.drop_packet("duplicate");
             return;
         }
         self.peers.touch(sender);
         out.relay = self.maybe_relay(packet);
-        self.track_burst(sender, &packet.payload, true, out);
+        self.track_decoded_burst(sender, burst, true, out);
     }
 
     /// witchat does not decode the audio live (and never auto-plays it); it
@@ -171,6 +178,12 @@ impl MeshRouter {
             tracing::debug!(peer = %sender.hex, bytes = body.len(), "voice: malformed burst packet");
             return;
         };
+        self.track_decoded_burst(sender, burst, public, out);
+    }
+
+    /// The burst is decoded once and tracked here, so callers that already
+    /// validated the body do not decode it twice.
+    fn track_decoded_burst(&mut self, sender: &PeerId, burst: VoiceBurst, public: bool, out: &mut Ingest) {
         let scope = if public { "mesh" } else { "dm" };
         let key = format!("{scope}:{}:{}", sender.hex, burst.burst_hex());
         let ended = matches!(burst.kind, BurstKind::End { .. } | BurstKind::Canceled);
