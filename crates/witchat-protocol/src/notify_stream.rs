@@ -22,6 +22,8 @@ use crate::payload_limits::{max_payload_bytes, MAX_FRAMED_FILE_BYTES};
 use std::time::{Duration, Instant};
 
 const HARD_CAP: usize = 8 * 1024 * 1024;
+// Keep a small reusable buffer, not the allocation of a completed large frame.
+const REUSE_CAP: usize = 4 * 1024;
 // Slow ATT links can make progress for minutes, but an abandoned prefix
 // must not consume unrelated traffic indefinitely.
 const STALL_RESET: Duration = Duration::from_secs(30);
@@ -56,16 +58,17 @@ struct FrameShape {
 
 impl FrameShape {
     /// The frame's structural length once every field the length depends on
-    /// has arrived; `None` while the route count is still outstanding.
+    /// has arrived; `None` while the route count is outstanding or the
+    /// length cannot be represented.
     fn resolved_length(&self, buffer: &[u8]) -> Option<usize> {
         let route_count_offset = self.frame_prefix + usize::from(self.has_recipient) * RECIPIENT_ID_SIZE;
-        let mut frame_length = route_count_offset + self.payload_length;
+        let mut frame_length = route_count_offset.checked_add(self.payload_length)?;
         if self.has_signature {
-            frame_length += SIGNATURE_SIZE;
+            frame_length = frame_length.checked_add(SIGNATURE_SIZE)?;
         }
         if self.has_route {
             let route_count = usize::from(*buffer.get(route_count_offset)?);
-            frame_length += 1 + route_count * SENDER_ID_SIZE;
+            frame_length = frame_length.checked_add(1 + route_count * SENDER_ID_SIZE)?;
         }
         Some(frame_length)
     }
@@ -289,6 +292,12 @@ impl NotificationStreamAssembler {
         if self.last_chunk.is_none() {
             self.started_at = None;
         }
+        // A complete frame may leave a megabyte-sized allocation even when
+        // only a short prefix (or nothing) remains. Preserve that prefix and
+        // its age, but release the excess instead of waiting for another write.
+        if self.buffer.capacity() > REUSE_CAP && self.buffer.len() <= REUSE_CAP {
+            self.buffer.shrink_to(REUSE_CAP);
+        }
         AssembleResult { frames, dropped_prefixes: dropped, reset: did_reset }
     }
 }
@@ -346,6 +355,46 @@ mod tests {
         let result = asm.append_at(&frame, start + STALL_RESET);
         assert!(result.reset);
         assert_eq!(result.frames, vec![frame]);
+    }
+
+    #[test]
+    fn rejected_length_cannot_wrap_the_frame_boundary() {
+        let shape = FrameShape {
+            frame_prefix: V2_HEADER_SIZE + SENDER_ID_SIZE,
+            payload_length: usize::MAX,
+            has_recipient: true,
+            has_signature: true,
+            has_route: false,
+        };
+        assert_eq!(shape.resolved_length(&[]), None);
+
+        let oversized = v2_wire(MessageType::FileTransfer as u8, 0, u32::MAX as usize);
+        let mut asm = NotificationStreamAssembler::new();
+        assert!(asm.append(&oversized).reset);
+        assert!(!asm.is_pending());
+        let frame = sample();
+        assert_eq!(asm.append(&frame).frames, vec![frame]);
+    }
+
+    #[test]
+    fn a_complete_large_frame_releases_excess_capacity_and_keeps_the_next_prefix() {
+        let mut large = v2_wire(MessageType::FileTransfer as u8, 0, 64 * 1024);
+        large.resize(large.len() + 64 * 1024, 0xA5);
+        let next = sample();
+        let mut chunk = large.clone();
+        chunk.extend_from_slice(&next[..20]);
+        let start = Instant::now();
+        let mut asm = NotificationStreamAssembler::new();
+        let first = asm.append_at(&chunk, start);
+        assert_eq!(first.frames, vec![large.clone()]);
+        assert!(!first.reset);
+        assert_eq!(&asm.buffer, &next[..20]);
+        assert!(asm.buffer.capacity() <= REUSE_CAP);
+        assert_eq!(asm.started_at, Some(start));
+        assert_eq!(asm.append_at(&next[20..], start + Duration::from_secs(1)).frames, vec![next]);
+        assert!(!asm.is_pending());
+        assert_eq!(asm.append(&large).frames, vec![large]);
+        assert!(asm.buffer.capacity() <= REUSE_CAP);
     }
 
     #[test]
