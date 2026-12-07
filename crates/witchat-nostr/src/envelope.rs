@@ -205,13 +205,11 @@ mod tests {
         let event = wrap("hi", &alice, &bob.public_key()).unwrap();
         assert!(unwrap(&event, &eve).is_err());
 
-        let mut json: serde_json::Value = serde_json::from_str(&event.as_json()).unwrap();
-        let content = json["content"].as_str().unwrap().to_string();
-        let flipped = format!("{}A{}", &content[..10], &content[11..]);
-        json["content"] = serde_json::Value::String(flipped);
-        if let Ok(tampered) = Event::from_json(json.to_string()) {
-            assert!(unwrap(&tampered, &bob).is_err());
-        }
+        let mut tampered = event;
+        let mut sealed = URL_SAFE_NO_PAD.decode(tampered.content.strip_prefix("v2:").unwrap()).unwrap();
+        *sealed.last_mut().unwrap() ^= 1;
+        tampered.content = format!("v2:{}", URL_SAFE_NO_PAD.encode(sealed));
+        assert_eq!(unwrap(&tampered, &bob), Err(EnvelopeError::Signature));
     }
 
     #[test]
