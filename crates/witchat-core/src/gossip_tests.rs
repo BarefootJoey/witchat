@@ -388,3 +388,54 @@ fn an_answer_names_its_announces_and_bundles_newest_first() {
     newest_first.sort_unstable_by(|a, b| b.cmp(a));
     assert_eq!(bundles, newest_first, "bundles are served newest first");
 }
+
+#[test]
+fn bundle_sync_keeps_the_newest_verified_publication_across_envelope_timestamps() {
+    let owner = MeshRouter::new(Identity::generate("owner"));
+    let mut holder = MeshRouter::new(Identity::generate("holder"));
+    holder.ingest_packet(owner.build_announce().unwrap());
+    let now = now_millis();
+    let publication = |generation, timestamp, id| {
+        let mut bundle = PrekeyBundle {
+            noise_static: owner.identity.noise_public(),
+            prekeys: vec![witchat_protocol::Prekey { id, public: [id as u8; 32] }],
+            generated_at: generation,
+            signature: [0; 64],
+        };
+        witchat_crypto::prekey::sign_bundle(&mut bundle, owner.identity.signing_key());
+        let mut packet =
+            Packet::new(MessageType::PrekeyBundle as u8, owner.identity.sender_id(), bundle.encode().unwrap());
+        packet.timestamp = timestamp;
+        assert!(witchat_crypto::sign_packet(&mut packet, owner.identity.signing_key()));
+        packet
+    };
+    let older = publication(now - 4_000, now - 2_000, 1);
+    let newer = publication(now - 3_000, now - 3_000, 2);
+    let late_older = publication(now - 4_000, now - 1_000, 1);
+    let conflicting = publication(now - 3_000, now - 500, 3);
+    let refreshed = publication(now - 3_000, now, 2);
+    let req = RequestSync { types: Some(bundle_types()), ..RequestSync::empty_ask() };
+
+    for (packet, expected) in [
+        (&older, &older),
+        (&newer, &newer),
+        (&late_older, &newer),
+        (&conflicting, &newer),
+        (&refreshed, &refreshed),
+        (&newer, &refreshed),
+    ] {
+        assert!(holder.ingest_packet(packet.clone()).accepted);
+        let replies: Vec<_> = holder
+            .gossip
+            .answer(&req, now)
+            .into_iter()
+            .filter(|p| p.type_id == MessageType::PrekeyBundle as u8)
+            .collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].payload, expected.payload);
+        assert_eq!(replies[0].timestamp, expected.timestamp);
+        assert!(verify_packet_with(&replies[0], &owner.identity.signing_public()));
+    }
+    let assigned = holder.prekeys.bundles.assign("message", &owner.identity.noise_public(), now).unwrap();
+    assert_eq!(assigned.id, 2, "local sealing and gossip agree on the newest generation");
+}

@@ -108,12 +108,17 @@ impl Gossip {
             Some(MessageType::PrekeyBundle) if Self::fresh(packet, now_ms, BUNDLE_MAX_AGE_MS) => {
                 let Some(bundle) = PrekeyBundle::decode(&packet.payload) else { return };
                 let owner = bundle.noise_static;
-                match self.bundles.get(&owner) {
-                    Some(old) if old.timestamp >= packet.timestamp => {}
-                    None if self.bundles.len() >= BUNDLE_CAP => {}
-                    _ => {
-                        self.bundles.insert(owner, clean(packet));
-                    }
+                // Order by the signed publication generation, as BundleStore
+                // does. The envelope timestamp only refreshes the same
+                // publication; a newer envelope must not revive old keys.
+                let replace = match self.bundles.get(&owner) {
+                    Some(old) => PrekeyBundle::decode(&old.payload).is_none_or(|held| {
+                        bundle.generated_at > held.generated_at || (bundle == held && packet.timestamp > old.timestamp)
+                    }),
+                    None => self.bundles.len() < BUNDLE_CAP,
+                };
+                if replace {
+                    self.bundles.insert(owner, clean(packet));
                 }
             }
             Some(MessageType::Fragment) if Self::fresh(packet, now_ms, MAX_AGE_MS) => {
