@@ -3,6 +3,7 @@ name = "witchat-crypto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "Identity, Noise XX, and Ed25519 signing for witchat"
 publish = false
 

@@ -208,6 +208,23 @@ pub fn normalize_geohash(value: &str) -> String {
     value.trim().trim_start_matches('#').to_lowercase()
 }
 
+/// The notices geo tab (iOS `NoticesView` geo scope).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotesCommand {
+    /// Read the notes of this cell and its neighbors.
+    Open(String),
+    Close,
+    /// `lifetime` None is a note that stays until deleted (Nostr only);
+    /// otherwise a board post in `cell`, copied to Nostr with that expiry.
+    Post {
+        cell: String,
+        content: String,
+        lifetime: Option<std::time::Duration>,
+    },
+    /// One of ours: a board post id (32 hex) or a note's event id (64 hex).
+    Delete(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,21 +248,4 @@ mod tests {
         assert!(parse_command_line("   ").is_none());
         assert!(parse_command_line("/sned x").is_none(), "unknown commands are not chat");
     }
-}
-
-/// The notices geo tab (iOS `NoticesView` geo scope).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NotesCommand {
-    /// Read the notes of this cell and its neighbors.
-    Open(String),
-    Close,
-    /// `lifetime` None is a note that stays until deleted (Nostr only);
-    /// otherwise a board post in `cell`, copied to Nostr with that expiry.
-    Post {
-        cell: String,
-        content: String,
-        lifetime: Option<std::time::Duration>,
-    },
-    /// One of ours: a board post id (32 hex) or a note's event id (64 hex).
-    Delete(String),
 }

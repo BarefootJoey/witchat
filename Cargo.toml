@@ -51,7 +51,6 @@ chacha20poly1305 = "0.10"
 # optional passphrase when no session keyring runs (MIT OR Apache-2.0).
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 snow = { version = "0.9", features = ["risky-raw-split"] }
-hkdf = "0.12"
 hmac = "0.12"
 base64 = "0.22"
 zeroize = { version = "1", features = ["zeroize_derive"] }
@@ -64,7 +63,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 btleplug = "0.11"
-uuid-ble = { package = "uuid", version = "1" }
 futures = "0.3"
 # "advanced" only makes public the widget API iced already builds (no new crate):
 # the floating right-click menu needs a widget that reports where the click was.

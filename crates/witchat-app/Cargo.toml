@@ -3,6 +3,7 @@ name = "witchat-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 description = "Witchat desktop client"
 publish = false

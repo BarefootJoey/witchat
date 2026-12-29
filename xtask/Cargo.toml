@@ -3,6 +3,7 @@ name = "witchat-xtask"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "Release helpers: checksums, provenance, dependency notices"
 publish = false
 
@@ -17,3 +18,8 @@ hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+# A command-line tool whose job is to print, so the workspace's print lints
+# do not apply; clippy still runs on it with -D warnings. An empty [lints]
+# says so on purpose.
+[lints]
