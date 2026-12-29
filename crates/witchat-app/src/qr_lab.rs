@@ -7,6 +7,7 @@
 //!   picture for the phone to scan. The phone must NOT mark us verified.
 //! - `--qr-lab <url or picture>`: a phone's QR re-signed the same way,
 //!   plus a tampered copy that was not re-signed. Paste both into witchat.
+#![allow(clippy::print_stdout, clippy::print_stderr, reason = "command-line entry point: the terminal is its output")]
 
 use crate::identity_store;
 use crate::qr_image::{decode_qr_file, save_qr_png};

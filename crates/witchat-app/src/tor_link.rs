@@ -151,6 +151,7 @@ pub fn heartbeat(
                                 nickname: None,
                                 teleported: false,
                                 mine: true,
+                                history_at: None,
                             }));
                         }
                         Err(err) => {

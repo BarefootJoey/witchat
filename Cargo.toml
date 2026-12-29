@@ -11,11 +11,24 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/witchat/witchat"
+repository = "https://github.com/BarefootJoey/witchat"
 rust-version = "1.90"
+
+# The official bitchat release this tree was compared with; the README badge reads it.
+[workspace.metadata]
+bitchat = "2.2.2"
+
+# Leftovers that should never ship. Command-line entry points opt out of the print lints
+# with a module-level allow; clippy.toml lets tests print and unwrap.
+[workspace.lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
 
 [workspace.dependencies]
 witchat-protocol = { path = "crates/witchat-protocol" }
@@ -34,6 +47,9 @@ rand = "0.8"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 chacha20poly1305 = "0.10"
+# Linux only: derives the key that seals identity and outbox from an
+# optional passphrase when no session keyring runs (MIT OR Apache-2.0).
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 snow = { version = "0.9", features = ["risky-raw-split"] }
 hkdf = "0.12"
 hmac = "0.12"
@@ -41,6 +57,8 @@ base64 = "0.22"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Test-only: property tests for the wire decoders. No fork/timeout features, so no extra process machinery.
+proptest = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -48,7 +66,9 @@ tracing-appender = "0.2"
 btleplug = "0.11"
 uuid-ble = { package = "uuid", version = "1" }
 futures = "0.3"
-iced = { version = "0.13", features = ["tokio", "debug", "image", "canvas"] }
+# "advanced" only makes public the widget API iced already builds (no new crate):
+# the floating right-click menu needs a widget that reports where the click was.
+iced = { version = "0.13", features = ["tokio", "image", "canvas", "advanced"] }
 chrono = { version = "0.4", features = ["clock"] }
 nostr-sdk = "0.45"
 # nostr-sdk's own event types; named for `Keys::generate` (os-rng) and NIP-13 mining.
@@ -71,6 +91,10 @@ rqrr = { version = "0.11", default-features = false }
 image = { version = "0.24", default-features = false, features = ["png", "jpeg"] }
 # Notification-area icon. Linux uses the ksni (D-Bus) backend, not GTK.
 tray-icon = { version = "0.26", default-features = false }
+# Pure-Rust AAC-LC encoder (MIT, no dependencies) for live push-to-talk and
+# voice notes at the iOS settings. Pinned: single maintainer, re-check the code
+# on every upgrade.
+syom = "=0.10.3"
 windows = { version = "0.61", features = [
     "Devices_Bluetooth",
     "Devices_Bluetooth_GenericAttributeProfile",
@@ -85,16 +109,20 @@ windows = { version = "0.61", features = [
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Registry",
+    "Win32_System_WinRT",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    "Media",
+    "Media_Audio",
     "Media_Capture",
     "Media_Capture_Frames",
     "Media_Core",
     "Media_MediaProperties",
     "Media_Playback",
+    "Media_Render",
     "Storage",
     "Storage_Search",
     "Storage_Streams",

@@ -19,10 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-Protocol compatibility notes
-----------------------------
-The BitChat wire protocol is specified by the official iOS/macOS client
-(permissionlesstech/bitchat), released under the Unlicense. Witchat
-reimplements that protocol independently and does not copy
-permissionlesstech/bitchat-android (GPL-3.0).

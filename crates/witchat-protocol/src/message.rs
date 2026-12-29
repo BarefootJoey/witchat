@@ -1,5 +1,6 @@
 //! Public chat payload from `BitchatMessage.toBinaryPayload()`.
 
+use crate::group::truncate_utf8;
 use crate::packet::now_millis;
 use uuid::Uuid;
 
@@ -71,10 +72,12 @@ impl ChatMessage {
         data.extend_from_slice(&self.timestamp_ms.to_be_bytes());
         push_len_str(&mut data, &self.id);
         push_len_str(&mut data, &self.sender);
-        let content = self.content.as_bytes();
-        let len = (content.len().min(65535) as u16).to_be_bytes();
-        data.extend_from_slice(&len);
-        data.extend_from_slice(&content[..content.len().min(65535)]);
+        // Cut on a character boundary: a byte cut inside a character is invalid
+        // UTF-8, which iOS `String(data:encoding:)` refuses (as for every
+        // length-prefixed string below).
+        let content = truncate_utf8(&self.content, u16::MAX as usize).as_bytes();
+        data.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        data.extend_from_slice(content);
 
         if let Some(orig) = &self.original_sender {
             push_len_str(&mut data, orig);
@@ -85,7 +88,9 @@ impl ChatMessage {
         if let Some(peer) = &self.sender_peer_id {
             push_len_str(&mut data, peer);
         }
-        if let Some(mentions) = &self.mentions {
+        // Only with the flag: iOS also writes a count for an empty list, a
+        // stray byte no reader looks at.
+        if let Some(mentions) = self.mentions.as_ref().filter(|m| !m.is_empty()) {
             data.push(mentions.len().min(255) as u8);
             for mention in mentions.iter().take(255) {
                 push_len_str(&mut data, mention);
@@ -109,9 +114,7 @@ impl ChatMessage {
         let has_mentions = flags & FLAG_MENTIONS != 0;
         let is_bridged = flags & FLAG_BRIDGED != 0;
 
-        if offset + 8 > data.len() {
-            return None;
-        }
+        // The 13-byte minimum above covers flags and the timestamp.
         let mut ts = [0u8; 8];
         ts.copy_from_slice(&data[offset..offset + 8]);
         let timestamp_ms = u64::from_be_bytes(ts);
@@ -164,10 +167,9 @@ impl ChatMessage {
 }
 
 fn push_len_str(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    let n = bytes.len().min(255);
-    out.push(n as u8);
-    out.extend_from_slice(&bytes[..n]);
+    let bytes = truncate_utf8(s, u8::MAX as usize).as_bytes();
+    out.push(bytes.len() as u8);
+    out.extend_from_slice(bytes);
 }
 
 fn read_len_str(data: &[u8], offset: &mut usize) -> Option<String> {
@@ -183,3 +185,7 @@ fn read_len_str(data: &[u8], offset: &mut usize) -> Option<String> {
     *offset += len;
     Some(s)
 }
+
+#[cfg(test)]
+#[path = "message_tests.rs"]
+mod tests;

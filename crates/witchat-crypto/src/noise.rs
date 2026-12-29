@@ -317,6 +317,56 @@ mod tests {
         assert_eq!(&plain[..m], b"interop");
     }
 
+    #[test]
+    fn replay_window_edges() {
+        let mut w = ReplayWindow::default();
+        w.mark(2000);
+        assert!(w.accepts(2000 - 1023), "the oldest nonce still inside the window");
+        assert!(!w.accepts(2000 - REPLAY_WINDOW), "exactly one window behind is too old");
+        assert!(!w.accepts(5), "far behind is too old");
+        w.mark(1500);
+        assert!(!w.accepts(1500), "seen inside the window");
+        assert!(w.accepts(2001));
+    }
+
+    #[test]
+    fn send_nonce_runs_to_u32_max_minus_one_then_stops() {
+        let (mut a, mut b) = pair();
+        let NoiseSession::Transport { send_nonce, .. } = &mut a else { panic!("pair() is in transport") };
+        *send_nonce = u64::from(u32::MAX) - 1;
+        let last = a.write_message(b"last").unwrap();
+        assert_eq!(&last[..4], &(u32::MAX - 1).to_be_bytes());
+        assert_eq!(b.read_message(&last).unwrap(), b"last");
+        assert!(matches!(a.write_message(b"one more"), Err(NoiseError::NonceExhausted)));
+    }
+
+    #[test]
+    fn transport_size_limits_are_inclusive() {
+        let (mut a, mut b) = pair();
+        let biggest = MAX_TRANSPORT_CIPHERTEXT - NONCE_PREFIX_BYTES - TAG_BYTES;
+        let c = a.write_message(&vec![0u8; biggest]).unwrap();
+        assert_eq!(c.len(), MAX_TRANSPORT_CIPHERTEXT);
+        assert_eq!(b.read_message(&c).unwrap().len(), biggest);
+        assert!(matches!(a.write_message(&vec![0u8; biggest + 1]), Err(NoiseError::TooLarge(_))));
+        let mut long = c;
+        long.push(0);
+        assert!(matches!(b.read_message(&long), Err(NoiseError::TooLarge(_))));
+        // An unseen nonce, so the length checks are what decide.
+        let mut shortest = vec![0u8; NONCE_PREFIX_BYTES + TAG_BYTES];
+        shortest[3] = 7;
+        assert!(matches!(b.read_message(&shortest), Err(NoiseError::Decrypt)), "long enough to try");
+        assert!(matches!(b.read_message(&shortest[..shortest.len() - 1]), Err(NoiseError::ShortCiphertext)));
+    }
+
+    #[test]
+    fn is_transport_only_after_a_finished_handshake() {
+        let mut fresh = NoiseSession::new(NoiseRole::Initiator, &[7u8; 32]).unwrap();
+        assert!(!fresh.is_transport());
+        assert!(!fresh.try_into_transport().unwrap(), "an unfinished handshake stays one");
+        assert!(!fresh.is_transport());
+        assert!(pair().0.is_transport());
+    }
+
     fn x25519_public(secret: &[u8; 32]) -> [u8; 32] {
         x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*secret)).to_bytes()
     }

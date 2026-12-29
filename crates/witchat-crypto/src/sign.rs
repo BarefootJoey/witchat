@@ -14,13 +14,10 @@ pub fn verify_packet(packet: &Packet, verifying: &VerifyingKey) -> bool {
     let Some(signature) = packet.signature else {
         return false;
     };
-    let Some(canonical) = packet.encode_for_signing() else {
-        return false;
-    };
     let Ok(sig) = Signature::from_slice(&signature) else {
         return false;
     };
-    verifying.verify(&canonical, &sig).is_ok()
+    packet.signing_preimages_for_verification().iter().any(|preimage| verifying.verify(preimage, &sig).is_ok())
 }
 
 /// Verify against a raw 32-byte Ed25519 key, as carried in announces.

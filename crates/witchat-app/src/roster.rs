@@ -46,10 +46,12 @@ impl Roster {
         }
     }
 
-    /// Learned from a sync replay; never downgrades an online peer.
+    /// Learned from a sync replay: a new entry, or a known peer's new name.
+    /// Never changes whether a peer is online.
     pub fn known(&mut self, id: &str, nick: &str) {
-        if !self.peers.iter().any(|p| p.id == id) {
-            self.peers.push(entry(id, nick, false));
+        match self.peers.iter_mut().find(|p| p.id == id) {
+            Some(peer) => peer.nick = nick.to_string(),
+            None => self.peers.push(entry(id, nick, false)),
         }
     }
 
@@ -166,8 +168,9 @@ mod tests {
         assert_eq!(roster.online("aa", "alice"), Presence::New);
         assert_eq!(roster.online("aa", "alice"), Presence::Unchanged);
         roster.known("bb", "bob");
-        roster.known("aa", "ignored");
-        assert_eq!(roster.online_count(), 1);
+        roster.known("aa", "alice renamed");
+        assert_eq!(roster.get("aa").unwrap().nick, "alice renamed", "a verified replay can rename");
+        assert_eq!(roster.online_count(), 1, "but not change who is online");
         assert_eq!(roster.offline_peers().count(), 1);
 
         roster.set_session("aa".into(), "secured".into());

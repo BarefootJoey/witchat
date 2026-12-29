@@ -158,4 +158,18 @@ mod tests {
         assert_eq!(coverage(2, true), "~1250 km");
         assert_eq!(coverage(7, false), "~0.1 mi");
     }
+
+    #[test]
+    fn every_length_has_its_ios_level() {
+        let levels: Vec<GeoLevel> = (0..=8).map(GeoLevel::for_length).collect();
+        use GeoLevel::*;
+        assert_eq!(levels, [Region, Region, Region, Province, Province, City, Neighborhood, Block, Block]);
+    }
+
+    #[test]
+    fn past_nine_characters_each_one_quarters_the_side() {
+        // 1.19 m at 10 characters; 14 would still read 0.0 km.
+        assert_eq!(coverage(14, true), "~0.0 km");
+        assert_eq!(coverage(10, true), coverage(12, true));
+    }
 }

@@ -1,0 +1,22 @@
+# cargo audit settings. Every ignore names why it cannot affect a build we
+# ship and what removes it; delete the entry when that lands.
+
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3, AVX-512 scalar multiplication bug. That backend
+    # is compiled only under `cfg(nightly)` (`src/backend/mod.rs`); releases
+    # and CI build on stable, which selects AVX2 or serial. The patched 5.x
+    # needs new majors of x25519-dalek, ed25519-dalek, and snow, which is a
+    # separate crypto upgrade after the December tag.
+    "RUSTSEC-2026-0620",
+    # zbus 4.4 (iced's dark-light) and 5.19 (rfd, ksni, notify-rust, and our
+    # own Linux calls): a message with an unknown header field stops the
+    # connection reading, a local denial of service. Linux only; witchat is
+    # a client on the session bus (tray, notifications, keyring, theme, file
+    # dialogs) and makes two short system-bus calls (GeoClue, logind). A
+    # process already running as the user could stop those until a restart;
+    # Bluetooth goes through bluer (libdbus) and is not affected. Patched in
+    # zbus 6.9; remove when iced, rfd, tray-icon and notify-rust move there
+    # and witchat-app follows.
+    "RUSTSEC-2026-0724",
+]

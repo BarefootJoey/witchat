@@ -22,9 +22,22 @@ pub enum PeripheralError {
     Other(String),
 }
 
+impl PeripheralError {
+    /// Worth another try later: Windows aborted, or a call failed. An
+    /// adapter, setting or radio that cannot advertise is not, until the
+    /// radio comes back.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Other(_))
+    }
+}
+
 impl BleCentral {
     /// Publish the bitchat service and advertise it. Returns a status line.
+    /// A server left from an earlier start is dropped first, so a retry
+    /// does not register the service twice.
     pub async fn start_peripheral(&self) -> Result<String, PeripheralError> {
+        #[cfg(any(windows, target_os = "linux"))]
+        drop(self.server.lock().unwrap_or_else(|p| p.into_inner()).take());
         #[cfg(any(windows, target_os = "linux"))]
         let service = if self.include_testnet {
             witchat_protocol::constants::SERVICE_UUID_TESTNET
@@ -73,6 +86,25 @@ fn inbound_link_id(device_id: &str) -> String {
     format!("in:{}", remote.to_ascii_uppercase())
 }
 
+/// Notifications to one phone that fail in a row before its inbound link
+/// counts as dead. A link Windows stopped serving fails every send with
+/// 0x8000000E and never reports Unreachable (lab, 19 Dec 2026).
+const DEAD_AFTER: u32 = 3;
+
+/// Failed notifications in a row on one inbound link.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Default)]
+struct FailStreak(u32);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl FailStreak {
+    /// Note one send; true once the link has failed [`DEAD_AFTER`] in a row.
+    fn note(&mut self, ok: bool) -> bool {
+        self.0 = if ok { 0 } else { self.0.saturating_add(1) };
+        self.0 >= DEAD_AFTER
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) use crate::bluez_server::Server;
 #[cfg(windows)]
@@ -80,7 +112,7 @@ pub(crate) use server::Server;
 
 #[cfg(windows)]
 mod server {
-    use super::{adapter_peripheral_support, inbound_link_id, PeripheralError};
+    use super::{adapter_peripheral_support, inbound_link_id, FailStreak, PeripheralError};
     use crate::central::{BleEvent, Link};
     use crate::link_limit::LinkLimit;
     use crate::writer::LINK_QUEUE;
@@ -241,6 +273,8 @@ mod server {
                 && status != GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData
             {
                 let error = *last_error.lock().unwrap_or_else(|p| p.into_inner());
+                // Release the service so the next try can register it again.
+                let _ = provider.StopAdvertising();
                 return Err(match error {
                     BluetoothError::Success => {
                         PeripheralError::Other(format!("Windows did not start advertising (status {})", status.0))
@@ -369,21 +403,33 @@ mod server {
     ) -> mpsc::Sender<Vec<u8>> {
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(LINK_QUEUE);
         let spawned = std::thread::Builder::new().name(format!("witchat-notify-{id}")).spawn(move || {
+            let drop_link = |why: &str| {
+                info!(%id, why, "dropping inbound link");
+                ctx.links.blocking_lock().remove(&id);
+                let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
+            };
+            let mut streak = FailStreak::default();
             while let Some(frame) = rx.blocking_recv() {
                 // Phones reassemble a notification stream, so a frame larger
                 // than one notification is split rather than dropped.
                 let max = client.MaxNotificationSize().map(usize::from).unwrap_or(20).max(20);
                 for chunk in frame.chunks(max) {
-                    match notify(&characteristic, &client, chunk) {
-                        Ok(GattCommunicationStatus::Success) => {}
+                    let ok = match notify(&characteristic, &client, chunk) {
+                        Ok(GattCommunicationStatus::Success) => true,
                         Ok(status) if status == GattCommunicationStatus::Unreachable => {
-                            info!(%id, "phone unreachable; dropping inbound link");
-                            ctx.links.blocking_lock().remove(&id);
-                            let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
-                            return;
+                            return drop_link("phone unreachable");
                         }
-                        Ok(status) => warn!(%id, status = status.0, "notification refused"),
-                        Err(err) => warn!(%id, %err, "notification failed"),
+                        Ok(status) => {
+                            warn!(%id, status = status.0, "notification refused");
+                            false
+                        }
+                        Err(err) => {
+                            warn!(%id, %err, "notification failed");
+                            false
+                        }
+                    };
+                    if streak.note(ok) {
+                        return drop_link("notifications keep failing");
                     }
                 }
             }
@@ -415,6 +461,24 @@ mod tests {
             "in:AA:BB:CC:12:34:56"
         );
         assert_eq!(inbound_link_id("weird"), "in:WEIRD");
+    }
+
+    #[test]
+    fn a_link_is_dead_after_three_failures_in_a_row() {
+        let mut streak = FailStreak::default();
+        assert!(!streak.note(false));
+        assert!(!streak.note(false));
+        assert!(!streak.note(true), "a success starts the count over");
+        assert!(!streak.note(false));
+        assert!(!streak.note(false));
+        assert!(streak.note(false));
+        assert!(streak.note(false), "still dead if the thread went on");
+    }
+
+    #[test]
+    fn only_a_failed_call_is_worth_retrying() {
+        assert!(PeripheralError::Other("status 3".into()).is_transient());
+        assert!(!PeripheralError::Unsupported("no peripheral role").is_transient());
     }
 
     /// Hardware check: `cargo test -p witchat-ble adapter_role -- --ignored --nocapture`.

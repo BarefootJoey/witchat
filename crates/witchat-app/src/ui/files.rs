@@ -2,14 +2,18 @@
 //! opening or revealing saved media, and voice-note playback.
 
 use super::{App, Message};
+use crate::commands::Command;
 use crate::inbox::Conversation;
-use crate::recorder::RecorderEvent;
+use crate::recorder::{BurstSink, RecorderEvent};
+use crate::roster::Roster;
 use iced::{event, keyboard, window, Event, Subscription, Task};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use witchat_protocol::file_packet::SENDABLE_EXTENSIONS;
 
 /// Keys the composer's command suggestions react to.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SlashKey {
     Up,
     Down,
@@ -39,13 +43,26 @@ impl App {
             self.set_error("no Downloads folder to record into".into());
             return;
         };
-        if let Err(err) = std::fs::create_dir_all(&dir) {
+        if let Err(err) = crate::private_file::create_dir_all(&dir) {
             self.set_error(format!("could not create {}: {err}", dir.display()));
             return;
         }
         self.voice.stop();
         self.record_target = Some(self.selected.clone());
-        self.recorder.start(dir.join(crate::recorder::note_name()));
+        let live = live_target(&self.selected, &self.roster, !self.social.live_voice_off)
+            .zip(self.handle.as_ref())
+            .map(|(target, handle)| {
+                let tx = handle.tx.clone();
+                let to = match target {
+                    LiveTarget::Mesh => None,
+                    LiveTarget::Peer(id) => Some(id),
+                };
+                let sink: BurstSink = Box::new(move |burst| {
+                    let _ = tx.send(Command::VoiceBurst { to: to.clone(), burst });
+                });
+                sink
+            });
+        self.recorder.start(dir, live);
     }
 
     pub(super) fn poll_recorder(&mut self) {
@@ -74,6 +91,41 @@ impl App {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LiveTarget {
+    Mesh,
+    Peer(String),
+}
+
+/// Where a recording streams live as it is captured (iOS `liveVoiceTarget`):
+/// everyone in `#mesh`, or a DM peer in Bluetooth range with a secured
+/// session. Anywhere else, or with live voice off, it stays a note sent
+/// when recording ends.
+fn live_target(selected: &Conversation, roster: &Roster, live_voice: bool) -> Option<LiveTarget> {
+    if !live_voice {
+        return None;
+    }
+    match selected {
+        Conversation::Mesh => Some(LiveTarget::Mesh),
+        Conversation::Dm(id) => {
+            let near = roster.get(id).is_some_and(|p| p.online);
+            (near && roster.session(id) == Some("secured")).then(|| LiveTarget::Peer(id.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// A live burst starting (`on`) or ending. With live voice off iOS drops
+/// inbound frames before any live bubble, so no talker shows; a stop
+/// always clears, in case the switch went off mid-burst.
+pub(super) fn track_talker(talking: &mut HashMap<String, Instant>, id: String, on: bool, live_voice: bool) {
+    if !on {
+        talking.remove(&id);
+    } else if live_voice {
+        talking.insert(id, Instant::now());
+    }
+}
+
 async fn pick() -> Option<PathBuf> {
     rfd::AsyncFileDialog::new()
         .set_title("send a photo, voice note or PDF")
@@ -89,20 +141,37 @@ pub(super) fn window_events() -> Subscription<Message> {
         Event::Window(window::Event::FileHovered(_)) => Some(Message::DropHover(true)),
         Event::Window(window::Event::FilesHoveredLeft) => Some(Message::DropHover(false)),
         Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+        Event::Window(window::Event::Resized(size)) => Some(Message::Resized(size)),
         Event::Window(window::Event::Focused) => Some(Message::Focus(true)),
         Event::Window(window::Event::Unfocused) => Some(Message::Focus(false)),
-        Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(named), .. }) => {
-            use keyboard::key::Named;
-            let key = match named {
-                Named::Tab => SlashKey::Complete,
-                Named::ArrowUp => SlashKey::Up,
-                Named::ArrowDown => SlashKey::Down,
-                _ => return None,
-            };
-            Some(Message::SlashKey(key))
+        Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(named), modifiers, .. }) => {
+            window_key(named, modifiers)
         }
         _ => None,
     })
+}
+
+/// Esc is for the window (it closes the contact pane); the rest go to the composer.
+fn window_key(named: keyboard::key::Named, modifiers: keyboard::Modifiers) -> Option<Message> {
+    if named == keyboard::key::Named::Escape {
+        return Some(Message::Escape);
+    }
+    composer_key(named, modifiers).map(Message::SlashKey)
+}
+
+fn composer_key(named: keyboard::key::Named, modifiers: keyboard::Modifiers) -> Option<SlashKey> {
+    use keyboard::key::Named;
+    // Shift+Up/Down would select in a browser; moving the caret would drop
+    // the selection instead, so leave those alone.
+    if modifiers.shift() && matches!(named, Named::ArrowUp | Named::ArrowDown) {
+        return None;
+    }
+    match named {
+        Named::Tab => Some(SlashKey::Complete),
+        Named::ArrowUp => Some(SlashKey::Up),
+        Named::ArrowDown => Some(SlashKey::Down),
+        _ => None,
+    }
 }
 
 /// Open with the default Windows app (photo viewer, PDF reader, player).
@@ -193,4 +262,67 @@ pub(super) fn reveal_path(path: &Path) -> Option<String> {
     #[cfg(not(windows))]
     cmd.arg(path.parent().unwrap_or(path));
     cmd.spawn().err().map(|err| format!("could not show {}: {err}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shift_keeps_up_and_down_for_selecting_but_not_tab() {
+        use iced::keyboard::{key::Named, Modifiers};
+        let none = Modifiers::empty();
+        assert_eq!(composer_key(Named::ArrowUp, none), Some(SlashKey::Up));
+        assert_eq!(composer_key(Named::ArrowDown, none), Some(SlashKey::Down));
+        assert_eq!(composer_key(Named::Tab, none), Some(SlashKey::Complete));
+        assert_eq!(composer_key(Named::Enter, none), None);
+        assert_eq!(composer_key(Named::ArrowUp, Modifiers::SHIFT), None);
+        assert_eq!(composer_key(Named::ArrowDown, Modifiers::SHIFT), None);
+        assert_eq!(composer_key(Named::Tab, Modifiers::SHIFT), Some(SlashKey::Complete));
+    }
+
+    #[test]
+    fn escape_goes_to_the_window_and_arrows_to_the_composer() {
+        use iced::keyboard::{key::Named, Modifiers};
+        let none = Modifiers::empty();
+        assert!(matches!(window_key(Named::Escape, none), Some(Message::Escape)));
+        assert!(matches!(window_key(Named::Escape, Modifiers::SHIFT), Some(Message::Escape)));
+        assert!(matches!(window_key(Named::ArrowUp, none), Some(Message::SlashKey(SlashKey::Up))));
+        assert!(window_key(Named::Enter, none).is_none());
+    }
+
+    use super::*;
+
+    #[test]
+    fn only_mesh_and_a_secured_peer_in_range_go_live() {
+        let mut roster = Roster::default();
+        assert_eq!(live_target(&Conversation::Mesh, &roster, true), Some(LiveTarget::Mesh));
+        let dm = Conversation::Dm("aa".into());
+        assert_eq!(live_target(&dm, &roster, true), None, "unknown peer");
+        roster.online("aa", "alice");
+        assert_eq!(live_target(&dm, &roster, true), None, "in range, not secured");
+        roster.set_session("aa".into(), "secured".into());
+        assert_eq!(live_target(&dm, &roster, true), Some(LiveTarget::Peer("aa".into())));
+        roster.offline("aa");
+        assert_eq!(live_target(&dm, &roster, true), None, "secured but out of range (Nostr only)");
+        assert_eq!(live_target(&Conversation::Group("g".into()), &roster, true), None);
+    }
+
+    #[test]
+    fn live_voice_off_records_a_classic_note_everywhere() {
+        let mut roster = Roster::default();
+        roster.online("aa", "alice");
+        roster.set_session("aa".into(), "secured".into());
+        assert_eq!(live_target(&Conversation::Mesh, &roster, false), None);
+        assert_eq!(live_target(&Conversation::Dm("aa".into()), &roster, false), None);
+    }
+
+    #[test]
+    fn talkers_show_only_with_live_voice_on_and_always_clear() {
+        let mut talking = HashMap::new();
+        track_talker(&mut talking, "aa".into(), true, false);
+        assert!(talking.is_empty(), "off: no live indicator, as iOS drops the frames");
+        track_talker(&mut talking, "aa".into(), true, true);
+        assert!(talking.contains_key("aa"));
+        track_talker(&mut talking, "aa".into(), false, false);
+        assert!(talking.is_empty(), "a stop clears even after switching off");
+    }
 }

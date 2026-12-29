@@ -19,7 +19,9 @@ impl PeerCapabilities {
 
     /// What this build advertises in announces and `AuthenticatedPeerState`.
     /// Bit 9 promises durable receipt dedup and bounded automatic resend.
-    pub const LOCAL: u64 = Self::PRIVATE_MEDIA | Self::PRIVATE_MEDIA_RECEIPTS;
+    /// Bit 4: every node stores, relays and syncs board posts.
+    /// Bit 5: we send and accept vouch attestations.
+    pub const LOCAL: u64 = Self::BOARD | Self::VOUCH | Self::PRIVATE_MEDIA | Self::PRIVATE_MEDIA_RECEIPTS;
 
     pub fn empty() -> Self {
         Self { raw: 0 }
@@ -83,5 +85,34 @@ mod tests {
     fn names_known_and_unknown_bits() {
         let caps = PeerCapabilities { raw: PeerCapabilities::PREKEYS | PeerCapabilities::PRIVATE_MEDIA | 1 << 12 };
         assert_eq!(caps.names(), vec!["prekeys", "media", "bit12"]);
+    }
+
+    #[test]
+    fn bits_match_ios() {
+        type C = PeerCapabilities;
+        let bits = [
+            C::PREKEYS,
+            C::WIFI_BULK,
+            C::GATEWAY,
+            C::GROUPS,
+            C::BOARD,
+            C::VOUCH,
+            C::MESH_DIAGNOSTICS,
+            C::BRIDGE,
+            C::PRIVATE_MEDIA,
+            C::PRIVATE_MEDIA_RECEIPTS,
+        ];
+        assert_eq!(bits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]);
+        assert_eq!(C::LOCAL, 0x330, "board, vouch, media, media receipts");
+        assert_eq!(C::local().raw, C::LOCAL);
+        assert_eq!(C::empty().raw, 0);
+    }
+
+    #[test]
+    fn contains_tests_one_bit() {
+        let caps = PeerCapabilities::local();
+        assert!(caps.contains(PeerCapabilities::BOARD));
+        assert!(!caps.contains(PeerCapabilities::PREKEYS));
+        assert!(!PeerCapabilities::empty().contains(PeerCapabilities::BOARD));
     }
 }

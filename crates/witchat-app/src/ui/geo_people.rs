@@ -11,7 +11,7 @@ use crate::mesh_worker::GeoSighting;
 use crate::theme;
 use iced::widget::{button, row, text};
 use iced::{Alignment, Element, Length};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 /// iOS `GeohashParticipantTracker` activity cutoff.
@@ -35,6 +35,17 @@ pub(super) struct GeoPerson {
     pub mine: bool,
 }
 
+/// What one sighting did to a cell's list, for the debug log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Noted {
+    /// Replayed history older than the window: ignored.
+    TooOld,
+    /// First time this key is heard in the cell.
+    New,
+    /// Already known: its last-heard time moves forward (never back).
+    Again,
+}
+
 #[derive(Default)]
 pub(super) struct GeoPeople {
     /// cell -> sender pubkey -> what we know.
@@ -42,16 +53,37 @@ pub(super) struct GeoPeople {
 }
 
 impl GeoPeople {
+    /// Count a sighting (iOS `recordParticipant`). Replayed history counts
+    /// at its own time, clamped to now, and not at all once older than the
+    /// window; then it neither adds the sender nor marks them teleported.
+    /// A live event counts on arrival, so a skewed clock still shows.
+    /// Logs each sighting at debug, so a lab run can match the list to the
+    /// log: only the key's last 4 hex (as the list shows it), never a name.
     pub(super) fn note(&mut self, sighting: GeoSighting) {
-        let now = Instant::now();
-        let entry = self.seen.entry(sighting.geohash).or_default().entry(sighting.pubkey).or_insert(Participant {
-            first: now,
-            last: now,
+        let cell = sighting.geohash.clone();
+        let who = suffix(&sighting.pubkey).to_owned();
+        let via = if sighting.nickname.is_some() { "post" } else { "presence" };
+        let (history, teleported, mine) = (sighting.history_at.is_some(), sighting.teleported, sighting.mine);
+        let noted = self.note_at(sighting, Instant::now(), crate::outbox::unix_now());
+        tracing::debug!(%cell, %who, via, history, teleported, mine, ?noted, here = self.count(&cell), "geo people: heard");
+    }
+
+    fn note_at(&mut self, sighting: GeoSighting, now: Instant, now_secs: u64) -> Noted {
+        let ago = sighting.history_at.map_or(Duration::ZERO, |at| Duration::from_secs(now_secs.saturating_sub(at)));
+        if ago >= PARTICIPANT_WINDOW {
+            return Noted::TooOld;
+        }
+        let stamp = now.checked_sub(ago).unwrap_or(now);
+        let cell = self.seen.entry(sighting.geohash).or_default();
+        let noted = if cell.contains_key(&sighting.pubkey) { Noted::Again } else { Noted::New };
+        let entry = cell.entry(sighting.pubkey).or_insert(Participant {
+            first: stamp,
+            last: stamp,
             nickname: None,
             teleported: false,
             mine: false,
         });
-        entry.last = now;
+        entry.last = entry.last.max(stamp);
         // A heartbeat must not erase the name learned from a post.
         if sighting.nickname.is_some() {
             entry.nickname = sighting.nickname;
@@ -59,6 +91,7 @@ impl GeoPeople {
         // iOS only ever marks someone teleported, never back.
         entry.teleported |= sighting.teleported;
         entry.mine |= sighting.mine;
+        noted
     }
 
     pub(super) fn count(&self, cell: &str) -> usize {
@@ -72,7 +105,7 @@ impl GeoPeople {
         active
             .into_iter()
             .map(|(pubkey, p)| {
-                let suffix = &pubkey[pubkey.len().saturating_sub(4)..];
+                let suffix = suffix(pubkey);
                 let name = match (&p.nickname, p.mine) {
                     (_, true) => format!("{my_nick}#{suffix}"),
                     (Some(nick), false) => nick.clone(),
@@ -86,14 +119,23 @@ impl GeoPeople {
     /// How the people list names `pubkey` in `cell`, if they were heard there.
     pub(super) fn name_of(&self, cell: &str, pubkey: &str) -> Option<String> {
         let p = self.seen.get(cell)?.get(pubkey)?;
-        let suffix = &pubkey[pubkey.len().saturating_sub(4)..];
+        let suffix = suffix(pubkey);
         Some(p.nickname.clone().unwrap_or_else(|| format!("anon#{suffix}")))
+    }
+
+    /// `nick#abcd` of everyone else heard posting in `cell` lately, leaving out
+    /// `blocked` keys: whom a mention can name (iOS `geoNicknames`).
+    pub(super) fn named(&self, cell: &str, blocked: &BTreeSet<String>) -> Vec<String> {
+        self.active(cell)
+            .filter(|(pubkey, p)| !p.mine && !blocked.contains(*pubkey))
+            .filter_map(|(_, p)| p.nickname.clone())
+            .collect()
     }
 
     /// Last 4 hex of our key in this cell, once we have been heard there.
     pub(super) fn my_suffix(&self, cell: &str) -> Option<&str> {
         let (pubkey, _) = self.seen.get(cell)?.iter().find(|(_, p)| p.mine)?;
-        Some(&pubkey[pubkey.len().saturating_sub(4)..])
+        Some(suffix(pubkey))
     }
 
     fn active(&self, cell: &str) -> impl Iterator<Item = (&String, &Participant)> {
@@ -125,7 +167,7 @@ impl App {
                 .last(&Conversation::GeoDm { cell: cell.into(), pubkey: pubkey.into() })
                 .filter(|l| !l.is_self)
                 .map(|l| l.from.clone());
-            from_lines.unwrap_or_else(|| format!("anon#{}", &pubkey[pubkey.len().saturating_sub(4)..]))
+            from_lines.unwrap_or_else(|| format!("anon#{}", suffix(pubkey)))
         })
     }
 
@@ -148,7 +190,7 @@ impl App {
                 Some(state) => format!("  {state}"),
                 None => "  nobody here in the last 5 min".into(),
             };
-            return vec![text(line).size(12).color(theme::GRAY).into()];
+            return vec![text(line).size(12).color(theme::p().gray).into()];
         }
         people.into_iter().map(|p| person_row(cell, p)).collect()
     }
@@ -159,17 +201,17 @@ impl App {
 fn person_row<'a>(cell: &str, person: GeoPerson) -> Element<'a, Message> {
     // iOS: a map pin for people there, a dashed face for teleported ones.
     let (glyph, place) = if person.teleported { ("◌", "teleported") } else { ("⌖", "") };
-    let color = if person.mine { theme::ORANGE } else { theme::peer_color(&person.pubkey) };
+    let color = if person.mine { theme::p().orange } else { theme::peer_color(&person.pubkey) };
     let name = text(person.name).size(14).color(color);
     let mut line =
         row![text(glyph).size(12).font(SYMBOL).color(color), if person.mine { name.font(BOLD) } else { name }]
             .spacing(6)
             .align_y(Alignment::Center);
     if person.mine {
-        line = line.push(text("(you)").size(12).color(theme::ORANGE));
+        line = line.push(text("(you)").size(12).color(theme::p().orange));
     }
     if !place.is_empty() {
-        line = line.push(text(place).size(10).color(theme::GRAY));
+        line = line.push(text(place).size(10).color(theme::p().gray));
     }
     if person.mine {
         return iced::widget::container(line).padding([2, 10]).into();
@@ -183,6 +225,11 @@ fn person_row<'a>(cell: &str, person: GeoPerson) -> Element<'a, Message> {
         .into()
 }
 
+/// Last 4 hex of a key, as the list shows it after `#`.
+fn suffix(pubkey: &str) -> &str {
+    pubkey.get(pubkey.len().saturating_sub(4)..).unwrap_or(pubkey)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,7 +241,48 @@ mod tests {
             nickname: nickname.map(Into::into),
             teleported,
             mine,
+            history_at: None,
         }
+    }
+
+    #[test]
+    fn a_mention_can_name_others_who_posted_and_are_not_blocked() {
+        let mut people = GeoPeople::default();
+        let now = Instant::now();
+        people.note_at(seen("aaaa1111", Some("al#1111"), false, false), now, 0);
+        people.note_at(seen("bbbb2222", None, false, false), now, 0);
+        people.note_at(seen("cccc3333", Some("me#3333"), false, true), now, 0);
+        people.note_at(seen("dddd4444", Some("troll#4444"), true, false), now, 0);
+        let blocked = BTreeSet::from(["dddd4444".to_string()]);
+        assert_eq!(people.named("9q8yy", &blocked), ["al#1111"]);
+        assert!(people.named("u4pru", &blocked).is_empty());
+    }
+
+    #[test]
+    fn replayed_history_counts_from_its_own_time() {
+        let mut people = GeoPeople::default();
+        let now = Instant::now();
+        let secs = 10_000;
+        let replay =
+            |pubkey: &str, at: u64| GeoSighting { history_at: Some(at), ..seen(pubkey, Some("x#1111"), true, false) };
+        assert_eq!(people.note_at(replay("old", secs - 301), now, secs), Noted::TooOld);
+        assert_eq!(people.count("9q8yy"), 0, "older than five minutes: not present, not teleported");
+        assert!(people.seen.get("9q8yy").is_none_or(|m| !m.contains_key("old")));
+
+        assert_eq!(people.note_at(replay("recent", secs - 60), now, secs), Noted::New);
+        let recent = &people.seen["9q8yy"]["recent"];
+        assert!(recent.teleported);
+        if let Some(expected) = now.checked_sub(Duration::from_secs(60)) {
+            assert_eq!(recent.last, expected, "counted at the event's time");
+        }
+
+        people.note_at(replay("ahead", secs + 600), now, secs);
+        assert_eq!(people.seen["9q8yy"]["ahead"].last, now, "a future stamp is clamped to now");
+
+        assert_eq!(people.note_at(seen("recent", None, false, false), now, secs), Noted::Again);
+        assert_eq!(people.seen["9q8yy"]["recent"].last, now, "a live event moves it forward");
+        assert_eq!(people.note_at(replay("recent", secs - 120), now, secs), Noted::Again);
+        assert_eq!(people.seen["9q8yy"]["recent"].last, now, "an older replay never moves it back");
     }
 
     #[test]
@@ -232,6 +320,12 @@ mod tests {
         assert!(list[0].mine);
         assert_eq!(people.my_suffix("9q8yy"), Some("3333"));
         assert_eq!(people.my_suffix("dr5ru"), None);
+    }
+
+    #[test]
+    fn the_suffix_is_the_last_four_hex() {
+        assert_eq!(suffix("abcdef0123"), "0123");
+        assert_eq!(suffix("ab"), "ab", "a short key is shown whole");
     }
 
     #[test]

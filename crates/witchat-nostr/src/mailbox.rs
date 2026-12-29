@@ -1,13 +1,13 @@
 //! Private messages to and from favorites over Nostr relays, so DMs work
 //! when the peer is out of Bluetooth range (iOS `NostrTransport`).
 
-use crate::embedded::{self, Embedded};
+use crate::bounded_set::BoundedSet;
+use crate::embedded::{self, Carried, Embedded};
 use crate::envelope;
 use crate::kdf::hkdf_sha256;
 use crate::transport::Transport;
 use crate::NostrError;
 use nostr_sdk::prelude::*;
-use std::collections::{HashSet, VecDeque};
 use tokio::sync::mpsc;
 
 /// iOS `NostrRelayManager` built-in relays.
@@ -23,9 +23,19 @@ const RELAY_WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(30
 pub struct InboundDm {
     /// Hex x-only key that authenticated the message.
     pub sender_hex: String,
-    pub payload: Embedded,
+    pub payload: Carried,
     /// Sender's real send time, unix seconds.
     pub sent_at: u64,
+}
+
+impl InboundDm {
+    /// The Noise payload of a DM; `None` for group traffic.
+    pub fn noise(&self) -> Option<&Embedded> {
+        match &self.payload {
+            Carried::Noise(embedded) => Some(embedded),
+            Carried::Group(_) => None,
+        }
+    }
 }
 
 /// A stable Nostr identity derived from the device's Noise secret, so it
@@ -38,6 +48,15 @@ pub fn derive_keys(seed: &[u8; 32]) -> Keys {
         }
     }
     unreachable!("256 HKDF outputs cannot all be invalid secp256k1 scalars")
+}
+
+/// Our x-only Nostr key and its BIP-340 signature over `digest(key)`: the
+/// Nostr half of a group message binding (iOS `makeSignedNostrBinding`).
+/// The secret never leaves this crate.
+pub fn group_binding_half(keys: &Keys, digest: impl FnOnce(&[u8; 32]) -> [u8; 32]) -> ([u8; 32], [u8; 64]) {
+    let pubkey = keys.public_key().to_bytes();
+    let signature = keys.sign_schnorr(digest(&pubkey));
+    (pubkey, signature.to_bytes())
 }
 
 pub fn npub_of(keys: &Keys) -> String {
@@ -109,6 +128,11 @@ impl Mailbox {
         npub_of(&self.keys)
     }
 
+    /// Our `[FAVORITED]` text, binding this npub to our mesh keys.
+    pub fn signed_favorited(&self, noise: &[u8; 32], signing: &[u8; 32]) -> Option<String> {
+        crate::favorite_binding::signed_favorited(&self.keys, noise, signing)
+    }
+
     /// Close every relay connection, e.g. before reconnecting through Tor.
     pub async fn disconnect(&self) {
         self.client.disconnect().await;
@@ -132,7 +156,7 @@ impl Mailbox {
                 let ClientNotification::Event { event, .. } = notification else {
                     continue;
                 };
-                if event.kind != Kind::from(envelope::KIND_GIFT_WRAP) || !seen.first(event.id.to_hex()) {
+                if event.kind != Kind::from(envelope::KIND_GIFT_WRAP) || !seen.insert(event.id.to_hex()) {
                     continue;
                 }
                 if let Some(dm) = open(&event, &keys) {
@@ -143,6 +167,48 @@ impl Mailbox {
             }
         });
         Ok(rx)
+    }
+
+    /// At least one relay is connected now.
+    pub async fn has_connected_relay(&self) -> bool {
+        self.client.relays().await.values().any(|relay| relay.status() == RelayStatus::Connected)
+    }
+
+    /// Publish a signed event as is; true once a relay answered `OK`.
+    pub async fn publish(&self, event: &Event) -> Result<bool, NostrError> {
+        Ok(!self.client.send_event(event).await?.success.is_empty())
+    }
+
+    /// Open a subscription of its own on these relays; matching events
+    /// arrive on the receiver, once each, until [`Self::unsubscribe`].
+    pub async fn subscribe_events(
+        &self,
+        filter: Filter,
+        kind: u16,
+    ) -> Result<(SubscriptionId, mpsc::UnboundedReceiver<Event>), NostrError> {
+        let mut notifications = self.client.notifications();
+        let id = self.client.subscribe(filter).await?.value;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ours = id.clone();
+        tokio::spawn(async move {
+            while let Some(notification) = notifications.next().await {
+                let ClientNotification::Event { subscription_id, event, .. } = notification else { continue };
+                if subscription_id != ours || event.kind.as_u16() != kind {
+                    continue;
+                }
+                if tx.send(*event).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok((id, rx))
+    }
+
+    pub async fn unsubscribe(&self, id: &SubscriptionId) {
+        // Unsubscribing only fails on a relay already gone, where it is moot.
+        if let Err(err) = self.client.unsubscribe(id).await {
+            tracing::debug!(%err, "nostr: unsubscribe");
+        }
     }
 
     /// Gift-wrap `content` (usually `bitchat1:…`) to `recipient_hex` and publish.
@@ -170,7 +236,7 @@ fn open(event: &Event, keys: &Keys) -> Option<InboundDm> {
         tracing::debug!("nostr: dropping DM with implausible timestamp");
         return None;
     }
-    let Some(payload) = embedded::decode(&opened.content) else {
+    let Some(payload) = embedded::decode_carried(&opened.content) else {
         tracing::debug!("nostr: ignoring non-bitchat DM content");
         return None;
     };
@@ -182,26 +248,7 @@ fn plausible(sent_at: u64, now: u64) -> bool {
     sent_at + LOOKBACK_SECS + CLOCK_SKEW_SECS >= now && sent_at <= now + CLOCK_SKEW_SECS
 }
 
-#[derive(Default)]
-struct Seen {
-    ids: HashSet<String>,
-    order: VecDeque<String>,
-}
-
-impl Seen {
-    fn first(&mut self, id: String) -> bool {
-        if !self.ids.insert(id.clone()) {
-            return false;
-        }
-        self.order.push_back(id);
-        if self.order.len() > SEEN_CAP {
-            if let Some(old) = self.order.pop_front() {
-                self.ids.remove(&old);
-            }
-        }
-        true
-    }
-}
+type Seen = BoundedSet<String, SEEN_CAP>;
 
 #[cfg(test)]
 mod tests {
@@ -226,7 +273,7 @@ mod tests {
         let event = envelope::wrap(&content, &alice, &bob.public_key()).unwrap();
         let dm = open(&event, &bob).unwrap();
         assert_eq!(dm.sender_hex, alice.public_key().to_hex());
-        assert_eq!(dm.payload.kind, NoisePayloadType::PrivateMessage);
+        assert_eq!(dm.noise().unwrap().kind, NoisePayloadType::PrivateMessage);
         assert!(open(&event, &alice).is_none());
     }
 
@@ -239,7 +286,7 @@ mod tests {
         let event = envelope::wrap(&content, &phone, &mine.public_key()).unwrap();
         let dm = open(&event, &mine).unwrap();
         assert_eq!(dm.sender_hex, phone.public_key().to_hex());
-        assert_eq!(dm.payload.kind, NoisePayloadType::PrivateMessage);
+        assert_eq!(dm.noise().unwrap().kind, NoisePayloadType::PrivateMessage);
         assert!(open(&event, &crate::derive_geo_keys(&seed, "dr")).is_none(), "another cell's key cannot open it");
     }
 
@@ -251,8 +298,8 @@ mod tests {
         assert!(!plausible(now - LOOKBACK_SECS - CLOCK_SKEW_SECS - 1, now));
         assert!(!plausible(now + CLOCK_SKEW_SECS + 1, now));
         let mut seen = Seen::default();
-        assert!(seen.first("a".into()));
-        assert!(!seen.first("a".into()));
+        assert!(seen.insert("a".into()));
+        assert!(!seen.insert("a".into()));
     }
 
     /// `cargo test -p witchat-nostr live_dm -- --ignored`: one gift wrap
@@ -280,7 +327,15 @@ mod tests {
         alice.disconnect().await;
         bob.disconnect().await;
         let dm = dm.expect("the gift wrap never came back from the relays").unwrap();
-        assert_eq!(dm.payload.kind, NoisePayloadType::PrivateMessage);
+        assert_eq!(dm.noise().unwrap().kind, NoisePayloadType::PrivateMessage);
         println!("gift wrap crossed the relays in {:?}", started.elapsed());
     }
 }
+
+#[cfg(test)]
+#[path = "mailbox_tests.rs"]
+mod bounds_tests;
+
+#[cfg(test)]
+#[path = "mailbox_live_tests.rs"]
+mod live_tests;

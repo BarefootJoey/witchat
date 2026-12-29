@@ -43,6 +43,12 @@ impl LinkBindings {
         self.links.remove(link);
     }
 
+    /// The shared BlueZ session ended. Per-phone inbound rows have no
+    /// sender of their own, so they go with it. Outbound links stay.
+    pub fn down_inbound(&mut self) {
+        self.links.retain(|id, _| !id.starts_with("in:"));
+    }
+
     /// Bind `link` to `peer`; returns outbound links to retire because a
     /// newer outbound link reaches the same peer. A phone may write to our
     /// GATT server without subscribing: no link comes up or goes down for
@@ -61,6 +67,14 @@ impl LinkBindings {
         }
         outbound.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         outbound.into_iter().skip(1).map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The peer sent a signed leave (iOS `retireLinks(ownedBy:)`): its links
+    /// stay up but speak for no one until its next announce binds them.
+    pub fn unbind_peer(&mut self, peer: &str) {
+        for link in self.links.values_mut().filter(|l| l.peer.as_deref() == Some(peer)) {
+            link.peer = None;
+        }
     }
 
     pub fn peer_of(&self, link: &str) -> Option<&str> {
@@ -122,6 +136,39 @@ mod tests {
         assert!(b.bind("in:EE", "p1").is_empty());
         assert_eq!(b.degree(), 3, "p1 on two links is one neighbor");
         assert!(b.bind("BB", "p1").len() == 1, "a link that now carries p1 joins its group");
+    }
+
+    #[test]
+    fn ending_the_shared_inbound_session_drops_per_phone_links() {
+        let t0 = Instant::now();
+        let mut b = LinkBindings::default();
+        b.up("in:bluez", t0);
+        b.up("in:AA", t0);
+        b.bind("in:AA", "p1");
+        b.up("out", t0);
+        b.bind("out", "p2");
+        b.down_inbound();
+        assert_eq!(b.peer_of("in:AA"), None);
+        assert_eq!(b.peer_of("in:bluez"), None);
+        assert_eq!(b.peer_of("out"), Some("p2"));
+    }
+
+    #[test]
+    fn a_leaving_peer_is_unbound_from_every_link_and_others_kept() {
+        let t0 = Instant::now();
+        let mut b = LinkBindings::default();
+        for link in ["AA", "in:BB", "CC"] {
+            b.up(link, t0);
+        }
+        b.bind("AA", "p1");
+        b.bind("in:BB", "p1");
+        b.bind("CC", "p2");
+        b.unbind_peer("p1");
+        assert_eq!(b.peer_of("AA"), None);
+        assert_eq!(b.peer_of("in:BB"), None);
+        assert_eq!(b.peer_of("CC"), Some("p2"));
+        assert_eq!(b.views().len(), 3, "links stay up");
+        assert!(b.bind("AA", "p1").is_empty(), "the next announce binds again");
     }
 
     #[test]

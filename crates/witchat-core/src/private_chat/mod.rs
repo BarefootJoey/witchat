@@ -5,12 +5,15 @@
 //! - Crossed msg1 (both sides initiated): the lower peer id keeps the
 //!   initiator role; the higher one yields and becomes responder.
 //! - Received private messages are acknowledged with a `delivered` payload.
-//! - Decrypt failures drop the session and re-handshake (rate limited).
+//! - Decrypt failures drop the packet and keep the session; ciphertext
+//!   with no session re-handshakes (rate limited).
 //! - Our DMs are resent until the peer acks them (in memory only, like the
-//!   official ephemeral design), then reported as failed.
+//!   official ephemeral design), then reported as failed. The last try to
+//!   a peer in range goes out on a fresh handshake.
 
 pub mod control;
 mod media_retry;
+mod route_exchange;
 mod timers;
 pub mod verify_qr;
 
@@ -216,11 +219,15 @@ impl MeshRouter {
 
         match current {
             Some((NoiseRole::Initiator, false)) if is_msg1 => {
-                if self.identity.peer_id().hex < sender.hex {
+                // iOS drops an unanswered initiator after `ordinaryHandshakeTimeout`;
+                // a stale one here would ignore the peer's msg1 for good.
+                let ours_live =
+                    self.dm.handshake_started.get(&sender.hex).is_some_and(|t| t.elapsed() < HANDSHAKE_STALL);
+                if ours_live && self.identity.peer_id().hex < sender.hex {
                     tracing::info!(peer = %sender.hex, "noise: crossed msg1; we are lower id, keep initiator");
                     return;
                 }
-                tracing::info!(peer = %sender.hex, "noise: crossed msg1; yielding to responder");
+                tracing::info!(peer = %sender.hex, ours_live, "noise: crossed msg1; yielding to responder");
                 if self.sessions.reset(sender.clone(), NoiseRole::Responder, &secret).is_err() {
                     return;
                 }
@@ -265,13 +272,12 @@ impl MeshRouter {
             return;
         };
         let _ = session.try_into_transport();
+        let mut reply = None;
         if !session.is_transport() {
             match session.write_message(&[]) {
-                Ok(reply) => {
+                Ok(bytes) => {
                     let _ = session.try_into_transport();
-                    if let Ok(pkt) = self.handshake_packet(sender, reply) {
-                        out.outbox.push(pkt);
-                    }
+                    reply = Some(bytes);
                 }
                 Err(err) => {
                     tracing::warn!(peer = %sender.hex, %err, "noise: handshake write failed");
@@ -280,12 +286,35 @@ impl MeshRouter {
                 }
             }
         }
+        if self.sessions.is_ready(sender) && !self.remote_key_matches(sender) {
+            // iOS `authenticatedRemoteKey` (#1645): the sender id is ours to
+            // check against the static key the handshake proved, or anyone
+            // could open a session under a known peer's id. Fail closed,
+            // before our final message goes out.
+            tracing::warn!(peer = %sender.hex, "noise: static key does not match the sender id");
+            self.drop_packet("noise peer id mismatch");
+            self.sessions.remove(sender);
+            self.dm.handshake_started.remove(&sender.hex);
+            out.events.push(MeshEvent::HandshakeProgress(sender.clone(), "failed".into()));
+            return;
+        }
+        if let Some(pkt) = reply.and_then(|bytes| self.handshake_packet(sender, bytes).ok()) {
+            out.outbox.push(pkt);
+        }
         if self.sessions.is_ready(sender) {
             self.on_session_ready(sender, out);
         } else {
             self.dm.handshake_started.insert(sender.hex.clone(), Instant::now());
             out.events.push(MeshEvent::HandshakeProgress(sender.clone(), "handshaking".into()));
         }
+    }
+
+    /// The proven remote static key hashes to `peer`'s id.
+    fn remote_key_matches(&self, peer: &PeerId) -> bool {
+        self.sessions
+            .get(peer)
+            .and_then(|s| s.remote_static())
+            .is_some_and(|key| PeerId::from_noise_public_key(&key).hex == peer.hex)
     }
 
     fn on_session_ready(&mut self, peer: &PeerId, out: &mut Ingest) {
@@ -309,6 +338,8 @@ impl MeshRouter {
             }
         }
         self.flush_qr_challenge(peer, out);
+        self.attempt_vouch(peer, out);
+        self.replay_group_deliveries(peer, out);
         self.remember_session_key(peer);
         self.courier_encounter(peer, out);
     }
@@ -326,15 +357,19 @@ impl MeshRouter {
         }
         let plain = match self.sessions.get_mut(sender).map(|s| s.read_message(&packet.payload)) {
             Some(Ok(plain)) => plain,
+            // Anyone can put a ready peer's id on a ciphertext. A transport
+            // failure (short, oversized, replayed, bad tag) leaves the keys
+            // and replay window untouched, so drop the packet and keep the
+            // session, as iOS does for these failures.
             Some(Err(err)) => {
-                tracing::warn!(peer = %sender.hex, %err, bytes = packet.payload.len(), "noise: decrypt failed");
+                tracing::warn!(peer = %sender.hex, %err, bytes = packet.payload.len(), "noise: decrypt failed; session kept");
                 self.drop_packet("noise decrypt failed");
-                self.sessions.remove(sender);
-                self.rehandshake(sender, out);
                 return;
             }
             None => return,
         };
+        // Only the session's peer could have sealed this, so it is live.
+        self.peers.touch(sender);
         let Some((&type_byte, body)) = plain.split_first() else {
             return;
         };
@@ -389,6 +424,14 @@ impl MeshRouter {
             Some(NoisePayloadType::VoiceFrame) => self.on_voice_frame(sender, body, out),
             Some(NoisePayloadType::VerifyChallenge) => self.on_verify_challenge(sender, body, out),
             Some(NoisePayloadType::VerifyResponse) => self.on_verify_response(sender, body, out),
+            Some(NoisePayloadType::Vouch) => self.on_vouch(sender, body, out),
+            Some(NoisePayloadType::NostrRouteExchange) => self.on_route_exchange(sender, body, out),
+            Some(NoisePayloadType::GroupInvite) => {
+                self.on_group_state(&crate::group::StateFrom::Mesh(sender.clone()), body, true, out)
+            }
+            Some(NoisePayloadType::GroupKeyUpdate) => {
+                self.on_group_state(&crate::group::StateFrom::Mesh(sender.clone()), body, false, out)
+            }
             other => {
                 tracing::debug!(peer = %sender.hex, ty = ?other, raw = type_byte, "noise: payload type not handled")
             }
@@ -469,3 +512,9 @@ impl MeshRouter {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bounds_tests;
+
+#[cfg(test)]
+mod route_exchange_tests;

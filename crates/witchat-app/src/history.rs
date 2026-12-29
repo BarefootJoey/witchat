@@ -62,7 +62,7 @@ fn to_saved(entry: &Entry) -> Option<SavedLine> {
     let channel = match &entry.conv {
         Conversation::Mesh => MESH.to_string(),
         Conversation::Geo(cell) => cell.clone(),
-        Conversation::Dm(_) | Conversation::GeoDm { .. } => return None,
+        Conversation::Dm(_) | Conversation::GeoDm { .. } | Conversation::Group(_) => return None,
     };
     let line = &entry.line;
     Some(SavedLine {
@@ -120,13 +120,7 @@ pub fn load(path: &Path) -> Result<Vec<SavedLine>> {
 }
 
 pub fn save(path: &Path, lines: &[SavedLine]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string(lines)?)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::private_file::replace(path, &serde_json::to_vec(lines)?)
 }
 
 pub fn delete(path: &Path) -> Result<()> {

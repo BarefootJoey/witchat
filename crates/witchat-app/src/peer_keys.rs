@@ -5,7 +5,7 @@
 
 use crate::{app_dirs, key_protect};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub type Saved = Vec<(String, [u8; 32])>;
 
@@ -49,19 +49,13 @@ impl PeerKeysFile {
     }
 }
 
-fn write(path: &PathBuf, keys: &Saved) -> anyhow::Result<()> {
+fn write(path: &Path, keys: &Saved) -> anyhow::Result<()> {
     if keys.is_empty() {
         let _ = fs::remove_file(path);
         return Ok(());
     }
     let sealed = key_protect::protect(&serde_json::to_vec(keys)?)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("sealed.tmp");
-    fs::write(&tmp, sealed)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::private_file::replace(path, &sealed)
 }
 
 #[cfg(test)]

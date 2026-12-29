@@ -40,6 +40,12 @@ pub const COMPRESSION_THRESHOLD: usize = 100;
 /// Official Noise protocol name.
 pub const NOISE_PROTOCOL_NAME: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 
+/// Most a compressed payload may inflate, as a multiple of its compressed
+/// size (`PacketPayloadLimits.maxDeflateRatio`).
 pub const MAX_DEFLATE_RATIO: usize = 1032;
+/// The same for file transfers and Noise packets (`maxMediaDeflateRatio`,
+/// iOS v2.1.x): media arrives already compressed and ciphertext does not
+/// compress, so only a bomb inflates further.
+pub const MAX_MEDIA_DEFLATE_RATIO: usize = 32;
 pub const MAX_NICKNAME_LEN: usize = 255;
 pub const MAX_ANNOUNCE_NEIGHBORS: usize = 10;

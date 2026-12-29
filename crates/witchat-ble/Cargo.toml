@@ -21,3 +21,6 @@ windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bluer = { version = "0.17", features = ["bluetoothd"] }
+
+[lints]
+workspace = true

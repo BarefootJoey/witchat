@@ -35,7 +35,8 @@ impl Worker {
             MeshEvent::Delivered(_, id) | MeshEvent::Read(_, id) => self.outbox_acked(id),
             MeshEvent::DeliveryFailed(peer, id) if self.outbox.holds(id) => {
                 tracing::info!(peer = %peer.hex, %id, "outbox: kept until the peer is back");
-                if !self.router.is_couriered(id) {
+                // A line already on Nostr is not waiting for the peer to come back.
+                if !self.is_carried(id) && !self.outbox.over_nostr(id) {
                     send(&self.evt_tx, UiEvent::Receipt { message_id: id.clone(), state: Delivery::Queued });
                 }
                 return None;
@@ -43,6 +44,7 @@ impl Worker {
             MeshEvent::PeerDiscovered(peer, _) => {
                 self.flush_outbox(peer);
                 self.offer_waiting_mail();
+                self.courier_announce(peer);
             }
             MeshEvent::PrivateMessage(line) => {
                 if let Err(err) = self.dm_seen.commit(&line.id) {
@@ -60,7 +62,9 @@ impl Worker {
             self.diag.contribution.dm_acked += 1;
         }
         self.outbox.acked(id);
+        self.router.dm_acked_elsewhere(id);
         self.router.courier_forget(id);
+        self.courier_acked(id);
     }
 
     /// No relay took a Nostr DM: it waits for the mesh like a mesh DM and
@@ -96,9 +100,11 @@ impl Worker {
     /// direct resend still wins if the peer comes back first.
     pub(crate) fn hand_to_couriers(&mut self, peer: &PeerId, parts: &[(String, String)]) {
         for (id, text) in parts {
+            // A relay drop needs no courier nearby, only the recipient's key.
+            self.bridge_drop(peer, id, text);
             let packets = self.router.courier_deposit(peer, id, text);
             let Some(first) = packets.first() else {
-                if self.router.is_couriered(id) {
+                if self.is_carried(id) {
                     continue;
                 }
                 tracing::info!(
@@ -128,6 +134,20 @@ impl Worker {
                 continue;
             }
             self.hand_to_couriers(&recipient, &[(id, text)]);
+        }
+    }
+
+    /// iOS `failOverUnackedMessage`: a mesh DM with no ack after
+    /// [`crate::outbox::NOSTR_FAILOVER_SECS`] also goes over Nostr to a peer
+    /// whose npub we hold, with the same id (receivers drop the duplicate).
+    /// A peer that linked for a moment and left would otherwise keep it until
+    /// it was back in Bluetooth range.
+    pub(crate) fn fail_over_to_nostr(&mut self) {
+        for (peer, id, text) in self.outbox.due_for_nostr(unix_now()) {
+            if self.nostr.send_private(&peer, &[(id.clone(), text)]) {
+                tracing::info!(%peer, %id, "outbox: no ack over Bluetooth; sent over Nostr too");
+                self.outbox.mark_over_nostr(&id);
+            }
         }
     }
 

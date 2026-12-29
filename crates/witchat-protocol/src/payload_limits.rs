@@ -42,3 +42,56 @@ pub fn max_frame_bytes(type_id: u8) -> usize {
         V2_HEADER_SIZE + SENDER_ID_SIZE + RECIPIENT_ID_SIZE + 1 + 255 * SENDER_ID_SIZE + 4 + SIGNATURE_SIZE + 255;
     max_payload_bytes(type_id) + overhead
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// iOS `PacketPayloadLimits` per type, every byte value; anything else
+    /// is an unknown type and keeps a v1 frame relayable.
+    const PINNED: &[(u8, usize)] = &[
+        (0x01, 4096),                  // announce
+        (0x02, 131_072),               // message
+        (0x03, 4096),                  // leave
+        (0x04, 65_536),                // courierEnvelope
+        (0x10, 4096),                  // noiseHandshake
+        (0x11, MAX_FRAMED_FILE_BYTES), // noiseEncrypted
+        (0x20, 1280),                  // fragment
+        (0x21, 8192),                  // requestSync
+        (0x22, MAX_FRAMED_FILE_BYTES), // fileTransfer
+        (0x23, 4096),                  // boardPost
+        (0x24, 4096),                  // prekeyBundle
+        (0x25, 131_072),               // groupMessage
+        (0x26, 4096),                  // ping
+        (0x27, 4096),                  // pong
+        (0x28, 65_536),                // nostrCarrier
+        (0x29, 4096),                  // voiceFrame
+        (0x2C, 4096),                  // announceV2
+    ];
+
+    #[test]
+    fn framed_file_ceiling_matches_ios() {
+        // 1 MiB + 18 B of TLV framing + two u16-long TLVs + v2 envelope (16 + 8 + 8 + 64).
+        assert_eq!(MAX_FRAMED_FILE_BYTES, 1_048_576 + 18 + 131_070 + 96);
+        assert_eq!(MAX_FRAMED_FILE_BYTES, 1_179_760);
+    }
+
+    #[test]
+    fn every_type_id_has_the_ios_payload_cap() {
+        for type_id in 0..=u8::MAX {
+            let expected = PINNED.iter().find(|(t, _)| *t == type_id).map_or(131_072, |(_, cap)| *cap);
+            assert_eq!(max_payload_bytes(type_id), expected, "type {type_id:#04x}");
+        }
+    }
+
+    #[test]
+    fn frame_cap_adds_the_widest_overhead() {
+        // v2 header, sender, recipient, 255-hop route with its count, the
+        // compressed-size field, signature and the most padding.
+        let overhead = 16 + 8 + 8 + 1 + 255 * 8 + 4 + 64 + 255;
+        assert_eq!(overhead, 2396);
+        for type_id in 0..=u8::MAX {
+            assert_eq!(max_frame_bytes(type_id), max_payload_bytes(type_id) + overhead, "type {type_id:#04x}");
+        }
+    }
+}

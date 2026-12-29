@@ -48,16 +48,21 @@ const FRAGMENT_FRAME_OVERHEAD: usize = 14 + 8 + 8 + 13;
 /// private-media contract (`privateMediaV1MaxFragments`).
 pub const MAX_FRAGMENTS: usize = 256;
 const MIN_CHUNK: usize = 64;
-/// Open fragment streams at once; past this the quietest is dropped, so a
+/// Open fragment streams at once; past this the oldest is dropped, so a
 /// neighbor minting fresh ids cannot grow the table without bound.
 const MAX_ASSEMBLIES: usize = 128;
+/// Pieces per stream a receiver accepts, as the iOS fragment header check.
+pub const MAX_RECEIVED_FRAGMENTS: usize = 10_000;
+/// Bytes held across all open streams, as iOS
+/// `defaultMaxTotalBufferedBytes`; also caps any one stream.
+const MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Chunk size so each fragment fits one write of `link_limit` bytes, as iOS
-/// `fragmentChunkSize(forLinkLimit:)`, but never more than `MAX_FRAGMENTS`
+/// `fragmentChunkSize(forLinkLimit:)`, but never more than `max_pieces`
 /// pieces (those then exceed the limit and travel as long writes).
-pub fn chunk_for_link(link_limit: Option<usize>, packet_len: usize) -> usize {
+pub fn chunk_for_link(link_limit: Option<usize>, packet_len: usize, max_pieces: usize) -> usize {
     let fit = link_limit.map_or(DEFAULT_FRAGMENT_SIZE, |l| l.saturating_sub(FRAGMENT_FRAME_OVERHEAD));
-    let floor = packet_len.div_ceil(MAX_FRAGMENTS);
+    let floor = packet_len.div_ceil(max_pieces.max(1));
     fit.min(DEFAULT_FRAGMENT_SIZE).max(floor).max(MIN_CHUNK)
 }
 
@@ -68,6 +73,10 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
         return Some(vec![packet.clone()]);
     }
     let chunks: Vec<&[u8]> = full.chunks(chunk).collect();
+    // A count no receiver accepts would also wrap the u16 `total`.
+    if chunks.len() > MAX_RECEIVED_FRAGMENTS {
+        return None;
+    }
     let total = chunks.len() as u16;
     // Random per packet, as in iOS: two fragmented packets from one sender
     // may be in flight at once (a file and a long DM) and must not merge.
@@ -84,25 +93,89 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
                 out.recipient_id = packet.recipient_id;
                 out.timestamp = packet.timestamp;
                 out.ttl = packet.ttl;
+                out.is_rsr = packet.is_rsr;
                 out
             })
             .collect(),
     )
 }
 
+/// Where a fragment came from, read off its outer packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentEnvelope {
+    pub sender: [u8; SENDER_ID_SIZE],
+    /// No recipient (or the broadcast address): any neighbor may hold the
+    /// missing pieces, so the stream can be recovered through gossip sync.
+    pub broadcast: bool,
+    /// A gossip-sync replay (`is_rsr`) rather than a live send.
+    pub rsr: bool,
+}
+
+/// Reassembles fragment streams the way iOS `BLEFragmentAssemblyBuffer`
+/// does (v2.1.3): streams keyed by sender and fragment id
+/// (`BLEFragmentKey`), the first copy of each piece kept, expiry from the
+/// last new piece, and a byte budget across all open streams.
 #[derive(Default)]
 pub struct FragmentAssembler {
-    assemblies: HashMap<[u8; 8], Assembly>,
+    assemblies: HashMap<AssemblyKey, Assembly>,
+    buffered_bytes: usize,
 }
+
+type AssemblyKey = ([u8; SENDER_ID_SIZE], [u8; 8]);
 
 struct Assembly {
     original_type: u8,
     total: u16,
-    chunks: HashMap<u16, Vec<u8>>,
-    seen: Instant,
-    /// Addressed to everyone, so any neighbor may hold the missing pieces.
     broadcast: bool,
+    chunks: HashMap<u16, Chunk>,
+    bytes: usize,
+    /// First piece: eviction order, as iOS `timestamp`.
+    started: Instant,
+    /// Last new piece: expiry and stall detection (upstream #2270).
+    last_new: Instant,
     resync_asked: Option<Instant>,
+}
+
+struct Chunk {
+    data: Vec<u8>,
+    rsr: bool,
+}
+
+impl Assembly {
+    fn new(fragment: &Fragment, broadcast: bool, now: Instant) -> Self {
+        Self {
+            original_type: fragment.original_type,
+            total: fragment.total,
+            broadcast,
+            chunks: HashMap::new(),
+            bytes: 0,
+            started: now,
+            last_new: now,
+            resync_asked: None,
+        }
+    }
+
+    /// The reassembled packet. It counts as a sync replay only when every
+    /// piece arrived as one, as iOS requires before marking it `isRSR`; a
+    /// live stream whose inner packet claims the flag is dropped (iOS
+    /// `BLEFragmentHandler`), since the flag is not signed. So is a packet
+    /// whose type is not the one the pieces claimed: the size budget and
+    /// the sync gate judged the stream by that claim.
+    fn into_packet(self) -> Option<Packet> {
+        let mut full = Vec::with_capacity(self.bytes);
+        let mut all_rsr = true;
+        for index in 0..self.total {
+            let chunk = self.chunks.get(&index)?;
+            full.extend_from_slice(&chunk.data);
+            all_rsr &= chunk.rsr;
+        }
+        let mut packet = Packet::decode(&full)?;
+        if packet.type_id != self.original_type || (packet.is_rsr && !all_rsr) {
+            return None;
+        }
+        packet.is_rsr = all_rsr;
+        Some(packet)
+    }
 }
 
 impl FragmentAssembler {
@@ -110,79 +183,126 @@ impl FragmentAssembler {
         Self::default()
     }
 
-    pub fn ingest(&mut self, fragment: Fragment) -> Option<Packet> {
-        self.ingest_from(fragment, false)
-    }
-
-    /// `broadcast`: the fragment packet had no recipient (or the broadcast
-    /// address), so its stream can be recovered through gossip sync.
-    pub fn ingest_from(&mut self, fragment: Fragment, broadcast: bool) -> Option<Packet> {
-        if fragment.total == 0 || fragment.index >= fragment.total {
+    /// Add one piece; the reassembled packet once the stream is complete.
+    pub fn ingest(&mut self, envelope: FragmentEnvelope, fragment: Fragment) -> Option<Packet> {
+        // An empty piece would let a sparse stream bypass the byte budget;
+        // a nested fragment would recurse (upstream #2105).
+        if fragment.data.is_empty()
+            || fragment.total == 0
+            || usize::from(fragment.total) > MAX_RECEIVED_FRAGMENTS
+            || fragment.index >= fragment.total
+            || fragment.original_type == MessageType::Fragment as u8
+        {
             return None;
         }
-        let max_frame = payload_limits::max_frame_bytes(fragment.original_type);
-        if !self.assemblies.contains_key(&fragment.id) && self.assemblies.len() >= MAX_ASSEMBLIES {
-            if let Some(quietest) = self.assemblies.iter().min_by_key(|(_, a)| a.seen).map(|(id, _)| *id) {
-                self.assemblies.remove(&quietest);
+        let key = (envelope.sender, fragment.id);
+        let limit = payload_limits::max_frame_bytes(fragment.original_type).min(MAX_BUFFERED_BYTES);
+        let held_bytes = match self.assemblies.get_mut(&key) {
+            Some(open) => {
+                if open.total != fragment.total
+                    || open.original_type != fragment.original_type
+                    || open.broadcast != envelope.broadcast
+                {
+                    return None;
+                }
+                if let Some(held) = open.chunks.get_mut(&fragment.index) {
+                    // First copy wins and a repeat does not extend the
+                    // stream's life; a sync replay of the same bytes may
+                    // mark the piece as replayed.
+                    if envelope.rsr && held.data == fragment.data {
+                        held.rsr = true;
+                    }
+                    return None;
+                }
+                open.bytes
             }
-        }
-        let entry = self.assemblies.entry(fragment.id).or_insert_with(|| Assembly {
-            original_type: fragment.original_type,
-            total: fragment.total,
-            chunks: HashMap::new(),
-            seen: Instant::now(),
-            broadcast,
-            resync_asked: None,
-        });
-        if entry.total != fragment.total || entry.original_type != fragment.original_type {
+            None => 0,
+        };
+        // Checked before any eviction, so an oversized piece costs another
+        // stream nothing (upstream #2044); an open stream keeps its pieces.
+        if held_bytes + fragment.data.len() > limit {
             return None;
         }
-        let assembled_so_far: usize = entry.chunks.values().map(|c| c.len()).sum();
-        if assembled_so_far + fragment.data.len() > max_frame {
-            self.assemblies.remove(&fragment.id);
-            return None;
+
+        let now = Instant::now();
+        let (mut assembly, started) = match self.assemblies.remove(&key) {
+            Some(open) => {
+                self.buffered_bytes -= open.bytes;
+                (open, false)
+            }
+            None => (Assembly::new(&fragment, envelope.broadcast, now), true),
+        };
+        assembly.bytes += fragment.data.len();
+        assembly.last_new = now;
+        assembly.chunks.insert(fragment.index, Chunk { data: fragment.data, rsr: envelope.rsr });
+        if assembly.chunks.len() == usize::from(assembly.total) {
+            return assembly.into_packet();
         }
-        entry.chunks.insert(fragment.index, fragment.data);
-        entry.seen = Instant::now();
-        if entry.chunks.len() as u16 != entry.total {
-            return None;
-        }
-        let mut full = Vec::new();
-        for i in 0..entry.total {
-            full.extend_from_slice(entry.chunks.get(&i)?);
-        }
-        self.assemblies.remove(&fragment.id);
-        Packet::decode(&full)
+        self.store_incomplete(key, assembly, started);
+        None
     }
 
+    /// Caps apply only when an incomplete stream is stored, so a rejected or
+    /// single-piece fragment never evicts one in flight. Oldest-started goes
+    /// first, as in iOS.
+    fn store_incomplete(&mut self, key: AssemblyKey, assembly: Assembly, started: bool) {
+        if started && self.assemblies.len() >= MAX_ASSEMBLIES {
+            self.evict_oldest();
+        }
+        while self.buffered_bytes + assembly.bytes > MAX_BUFFERED_BYTES && self.evict_oldest() {}
+        self.buffered_bytes += assembly.bytes;
+        self.assemblies.insert(key, assembly);
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some(oldest) = self.assemblies.iter().min_by_key(|(key, a)| (a.started, **key)).map(|(key, _)| *key) else {
+            return false;
+        };
+        if let Some(evicted) = self.assemblies.remove(&oldest) {
+            self.buffered_bytes -= evicted.bytes;
+        }
+        true
+    }
+
+    /// Drop streams with no new piece for `max_age`.
     pub fn gc(&mut self, max_age: Duration) {
-        self.assemblies.retain(|_, a| a.seen.elapsed() < max_age);
+        let mut freed = 0;
+        self.assemblies.retain(|_, a| {
+            let keep = a.last_new.elapsed() < max_age;
+            if !keep {
+                freed += a.bytes;
+            }
+            keep
+        });
+        self.buffered_bytes -= freed;
     }
 
     /// iOS `stalledBroadcastFragmentIDs`: broadcast streams still missing
-    /// pieces and quiet for `stalled_after`, not asked about within
+    /// pieces with no new one for `stalled_after`, not asked about within
     /// `retry_after`, longest-quiet first, at most [`MAX_FRAGMENT_IDS`].
-    /// The returned streams count as asked about.
+    /// Fragmented REQUEST_SYNC is link-local and never asked about. The
+    /// returned streams count as asked about.
     pub fn stalled_broadcast(&mut self, stalled_after: Duration, retry_after: Duration, now: Instant) -> Vec<[u8; 8]> {
-        let mut stalled: Vec<([u8; 8], Instant)> = self
+        let mut stalled: Vec<(AssemblyKey, Instant)> = self
             .assemblies
             .iter()
             .filter(|(_, a)| {
                 a.broadcast
-                    && (a.chunks.len() as u16) < a.total
-                    && now.saturating_duration_since(a.seen) >= stalled_after
+                    && a.original_type != MessageType::RequestSync as u8
+                    && a.chunks.len() < usize::from(a.total)
+                    && now.saturating_duration_since(a.last_new) >= stalled_after
                     && a.resync_asked.is_none_or(|t| now.saturating_duration_since(t) >= retry_after)
             })
-            .map(|(id, a)| (*id, a.seen))
+            .map(|(key, a)| (*key, a.last_new))
             .collect();
         stalled.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         stalled.truncate(MAX_FRAGMENT_IDS);
-        for (id, _) in &stalled {
-            if let Some(a) = self.assemblies.get_mut(id) {
+        for (key, _) in &stalled {
+            if let Some(a) = self.assemblies.get_mut(key) {
                 a.resync_asked = Some(now);
             }
         }
-        stalled.into_iter().map(|(id, _)| id).collect()
+        stalled.into_iter().map(|((_, id), _)| id).collect()
     }
 }
 
@@ -191,40 +311,5 @@ pub fn sender_as_fragment_id(sender: [u8; SENDER_ID_SIZE]) -> [u8; 8] {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn piece(id: u8, index: u16, total: u16) -> Fragment {
-        Fragment { id: [id; 8], index, total, original_type: MessageType::Message as u8, data: vec![index as u8; 8] }
-    }
-
-    #[test]
-    fn stalled_broadcast_streams_are_asked_about_once_per_retry() {
-        let mut assembler = FragmentAssembler::new();
-        assembler.ingest_from(piece(1, 0, 3), true);
-        assembler.ingest_from(piece(2, 0, 3), false);
-        let quiet = Duration::from_secs(5);
-        let retry = Duration::from_secs(10);
-        let now = Instant::now();
-        assert!(assembler.stalled_broadcast(quiet, retry, now).is_empty(), "not quiet long enough");
-        let later = now + Duration::from_secs(6);
-        assert_eq!(assembler.stalled_broadcast(quiet, retry, later), [[1; 8]], "only the broadcast stream");
-        assert!(assembler.stalled_broadcast(quiet, retry, later + Duration::from_secs(5)).is_empty());
-        assert_eq!(assembler.stalled_broadcast(quiet, retry, later + retry).len(), 1);
-    }
-
-    #[test]
-    fn open_streams_are_capped_dropping_the_quietest() {
-        let mut assembler = FragmentAssembler::new();
-        let first = Fragment { id: [0xff; 8], ..piece(0, 0, 2) };
-        assembler.ingest(first);
-        std::thread::sleep(Duration::from_millis(5));
-        for n in 0..MAX_ASSEMBLIES as u32 {
-            let mut id = [0u8; 8];
-            id[..4].copy_from_slice(&n.to_be_bytes());
-            assembler.ingest(Fragment { id, ..piece(0, 0, 2) });
-        }
-        assert_eq!(assembler.assemblies.len(), MAX_ASSEMBLIES);
-        assert!(!assembler.assemblies.contains_key(&[0xff; 8]), "the oldest stream goes first");
-    }
-}
+#[path = "fragment_tests.rs"]
+mod tests;

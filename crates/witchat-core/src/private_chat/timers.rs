@@ -1,8 +1,10 @@
-//! Periodic DM upkeep: retries, expiry, and stalled-handshake restarts.
+//! Periodic DM upkeep: retries, expiry, stalled-handshake restarts, and
+//! rekeying aged sessions.
 
 use super::{PendingDm, ACK_TIMEOUT, HANDSHAKE_STALL, MAX_SEND_ATTEMPTS, PENDING_EXPIRY};
 use crate::events::MeshEvent;
 use crate::router::{Ingest, MeshRouter};
+use crate::session::{REKEY_AFTER, SESSION_MAX_AGE};
 use std::time::Instant;
 use witchat_protocol::{Packet, PeerId};
 
@@ -18,6 +20,35 @@ impl MeshRouter {
             out.events.push(MeshEvent::DeliveryFailed(media.peer, media.message_id));
         }
         out.outbox.extend(self.restart_stalled_handshakes());
+        out.outbox.extend(self.rekey_aged_sessions(Instant::now()));
+        out
+    }
+
+    /// A DM acked over another transport (Nostr) stops its mesh retries, so
+    /// no resend or last-try re-handshake follows a line already delivered.
+    pub fn dm_acked_elsewhere(&mut self, message_id: &str) {
+        self.dm.inflight.remove(message_id);
+        for queue in self.dm.pending.values_mut() {
+            queue.retain(|dm| dm.message_id != message_id);
+        }
+        self.dm.pending.retain(|_, q| !q.is_empty());
+    }
+
+    /// iOS rekey timer (#1675): a session past [`REKEY_AFTER`] starts a fresh
+    /// handshake if the peer is in range, which the peer takes over its live
+    /// session as a rekey; DMs queue meanwhile as for any handshake. One past
+    /// [`SESSION_MAX_AGE`] is dropped, so the next contact starts fresh.
+    pub(crate) fn rekey_aged_sessions(&mut self, now: Instant) -> Vec<Packet> {
+        let mut out = Vec::new();
+        for (peer, age) in self.sessions.transport_older_than(REKEY_AFTER, now) {
+            if self.peers.is_reachable(&peer) {
+                tracing::info!(peer = %peer.hex, age_s = age.as_secs(), "noise: session aged; rekeying");
+                out.extend(self.begin_handshake(peer).ok());
+            } else if age >= SESSION_MAX_AGE {
+                tracing::info!(peer = %peer.hex, age_s = age.as_secs(), "noise: session expired out of range");
+                self.sessions.remove(&peer);
+            }
+        }
         out
     }
 
@@ -37,6 +68,18 @@ impl MeshRouter {
                 tracing::info!(peer = %dm.peer.hex, %id, "noise: DM not acknowledged; giving up");
                 out.events.push(MeshEvent::DeliveryFailed(dm.peer, id));
                 continue;
+            }
+            if dm.attempts + 1 == MAX_SEND_ATTEMPTS
+                && self.sessions.is_ready(&dm.peer)
+                && self.peers.is_reachable(&dm.peer)
+            {
+                // A peer in range that ignored every send may hold other keys
+                // (a lost rekey message leaves both sides "ready"). Only the
+                // peer can seal an ack, so this cannot be forged; a fresh msg1
+                // resets the peer's session on every client. The DM queues
+                // below and goes out once on the new session.
+                tracing::info!(peer = %dm.peer.hex, %id, "noise: DM unacknowledged in range; re-handshaking for the last try");
+                out.outbox.extend(self.begin_handshake(dm.peer.clone()).ok());
             }
             if self.sessions.is_ready(&dm.peer) {
                 tracing::info!(peer = %dm.peer.hex, %id, attempt = dm.attempts + 1, "noise: resending unacked DM");

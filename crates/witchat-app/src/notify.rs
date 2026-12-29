@@ -8,10 +8,22 @@
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-/// Escape text for the toast XML.
-#[cfg(any(windows, test))]
+/// Escape text for the toast XML, or for a Linux body the server reads as
+/// markup: group and nicknames are chosen by other people.
+#[cfg(any(windows, target_os = "linux", test))]
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The body as a Linux notification server will read it: escaped when it
+/// advertises `body-markup`, as is otherwise (it would show the entities).
+#[cfg(any(target_os = "linux", test))]
+fn linux_body(body: &str, markup: bool) -> std::borrow::Cow<'_, str> {
+    if markup {
+        xml_escape(body).into()
+    } else {
+        body.into()
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -111,11 +123,18 @@ mod linux {
         .unwrap_or(false)
     }
 
+    /// Whether the server reads the body as markup, asked once.
+    fn body_markup() -> bool {
+        static MARKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *MARKUP
+            .get_or_init(|| notify_rust::get_capabilities().is_ok_and(|caps| caps.iter().any(|c| c == "body-markup")))
+    }
+
     pub fn show(clicked: &Sender<u32>, tag: u32, group: &str, title: &str, body: &str) -> anyhow::Result<()> {
         let id = group_id(group);
         let handle = Notification::new()
             .summary(title)
-            .body(body)
+            .body(&super::linux_body(body, body_markup()))
             .appname("witchat")
             .id(id)
             .action("default", "open")
@@ -265,6 +284,13 @@ mod tests {
         let xml = toast_xml("witchat", "private message from <b>&\"x\"");
         assert!(xml.contains("from &lt;b&gt;&amp;&quot;x&quot;"));
         assert!(!xml.contains("<b>"));
+    }
+
+    #[test]
+    fn a_linux_body_is_escaped_only_for_a_markup_server() {
+        let body = "invited to <a href=\"x\">crew</a> & more";
+        assert_eq!(linux_body(body, true), "invited to &lt;a href=&quot;x&quot;&gt;crew&lt;/a&gt; &amp; more");
+        assert_eq!(linux_body(body, false), body);
     }
 
     #[cfg(windows)]

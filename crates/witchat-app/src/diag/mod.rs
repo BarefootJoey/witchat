@@ -79,7 +79,7 @@ pub struct PeerRow {
     pub verified: bool,
     pub session: &'static str,
     pub seen: Duration,
-    pub caps: Vec<String>,
+    pub caps: witchat_protocol::PeerCapabilities,
 }
 
 /// Everything the debug tab and report show, copied out of the worker.

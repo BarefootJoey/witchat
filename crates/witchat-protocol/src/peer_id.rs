@@ -59,3 +59,24 @@ impl std::fmt::Display for PeerId {
         f.write_str(&self.hex)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_groups_by_four_four_per_line() {
+        let fp = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            format_fingerprint(&fp),
+            "0123 4567 89AB CDEF\n0123 4567 89AB CDEF\n0123 4567 89AB CDEF\n0123 4567 89AB CDEF"
+        );
+    }
+
+    #[test]
+    fn short_and_display() {
+        let id = PeerId::from_hex("0011223344556677");
+        assert_eq!(id.short(), "00112233");
+        assert_eq!(id.to_string(), "0011223344556677");
+    }
+}

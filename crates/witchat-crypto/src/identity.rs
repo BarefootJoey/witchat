@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use witchat_protocol::hexutil;
 use witchat_protocol::PeerId;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::ZeroizeOnDrop;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
@@ -136,9 +136,12 @@ impl Identity {
     }
 }
 
-impl Drop for Identity {
-    fn drop(&mut self) {
-        let mut secret = self.noise_secret.to_bytes();
-        secret.zeroize();
-    }
-}
+// Both key types wipe themselves on drop (x25519-dalek's `zeroize(drop)`,
+// ed25519-dalek's `ZeroizeOnDrop`), so Identity needs no Drop of its own.
+// These stop the build if a dependency update turns that off: a bare
+// `[u8; 32]` needs no drop at all.
+const _: () = assert!(std::mem::needs_drop::<StaticSecret>(), "x25519 secret must wipe on drop");
+const _: fn() = || {
+    fn wiped_on_drop<T: ZeroizeOnDrop>() {}
+    wiped_on_drop::<SigningKey>();
+};

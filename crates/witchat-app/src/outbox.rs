@@ -10,7 +10,7 @@ use crate::{app_dirs, key_protect};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// iOS `MessageRouter.messageTTLSeconds`.
@@ -19,6 +19,9 @@ pub const TTL_SECS: u64 = 24 * 60 * 60;
 const MAX_PER_PEER: usize = 100;
 /// iOS `MessageRouter.maxSendAttempts`: delivery rounds before giving up.
 const MAX_ROUNDS: u8 = 8;
+/// iOS `MessageRouter.defaultConnectedTransportFailoverDelaySeconds`: a mesh
+/// DM still unacked this long also goes over Nostr.
+pub const NOSTR_FAILOVER_SECS: u64 = 4;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 struct QueuedDm {
@@ -29,6 +32,9 @@ struct QueuedDm {
     /// Went out over Nostr. Couriers wait until every relay has refused it.
     #[serde(default)]
     hold_couriers: bool,
+    /// Sent over Nostr, first or as the failover; never published twice.
+    #[serde(default)]
+    over_nostr: bool,
 }
 
 /// Messages that left the outbox without an acknowledgment.
@@ -83,7 +89,14 @@ impl Outbox {
 
     fn enqueue(&mut self, peer: &str, id: &str, content: &str, now: u64, hold_couriers: bool) -> Dropped {
         let queue = self.queues.entry(peer.to_string()).or_default();
-        queue.push(QueuedDm { id: id.into(), content: content.into(), queued_at: now, rounds: 1, hold_couriers });
+        queue.push(QueuedDm {
+            id: id.into(),
+            content: content.into(),
+            queued_at: now,
+            rounds: 1,
+            hold_couriers,
+            over_nostr: hold_couriers,
+        });
         let excess = queue.len().saturating_sub(MAX_PER_PEER);
         let dropped = queue.drain(..excess).map(|dm| dm.id).collect();
         self.save();
@@ -117,6 +130,36 @@ impl Outbox {
                     changed = true;
                 }
             }
+        }
+        if changed {
+            self.save();
+        }
+    }
+
+    /// `(peer, id, text)` of mesh DMs unacked for [`NOSTR_FAILOVER_SECS`] that
+    /// have not gone over Nostr (iOS `scheduleConnectedFailoverIfNeeded`).
+    pub fn due_for_nostr(&self, now: u64) -> Vec<(String, String, String)> {
+        self.queues
+            .iter()
+            .flat_map(|(peer, queue)| {
+                queue
+                    .iter()
+                    .filter(move |dm| !dm.over_nostr && now.saturating_sub(dm.queued_at) >= NOSTR_FAILOVER_SECS)
+                    .map(move |dm| (peer.clone(), dm.id.clone(), dm.content.clone()))
+            })
+            .collect()
+    }
+
+    pub fn over_nostr(&self, id: &str) -> bool {
+        self.queues.values().flatten().any(|dm| dm.id == id && dm.over_nostr)
+    }
+
+    /// This DM was published over Nostr; it stays until acked.
+    pub fn mark_over_nostr(&mut self, id: &str) {
+        let mut changed = false;
+        for dm in self.queues.values_mut().flatten().filter(|dm| dm.id == id && !dm.over_nostr) {
+            dm.over_nostr = true;
+            changed = true;
         }
         if changed {
             self.save();
@@ -202,19 +245,13 @@ impl Outbox {
         }
     }
 
-    fn write(&self, path: &PathBuf) -> anyhow::Result<()> {
+    fn write(&self, path: &Path) -> anyhow::Result<()> {
         if self.queues.is_empty() {
             let _ = fs::remove_file(path);
             return Ok(());
         }
         let sealed = key_protect::protect(&serde_json::to_vec(&self.queues)?)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("sealed.tmp");
-        fs::write(&tmp, sealed)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        crate::private_file::replace(path, &sealed)
     }
 }
 
@@ -303,5 +340,23 @@ mod tests {
         let old = r#"{"bob":[{"id":"m1","content":"hi","queued_at":1,"rounds":1}]}"#;
         let queues: BTreeMap<String, Vec<QueuedDm>> = serde_json::from_str(old).unwrap();
         assert!(!queues["bob"][0].hold_couriers);
+        assert!(!queues["bob"][0].over_nostr, "an older mesh DM may still fail over");
+    }
+
+    #[test]
+    fn an_unacked_mesh_dm_fails_over_to_nostr_once() {
+        let mut outbox = Outbox::open(None);
+        outbox.add("bob", "mesh", "hi", 100);
+        outbox.add_holding_couriers("bob", "nostr", "yo", 100);
+        outbox.add("carol", "late", "hey", 102);
+        assert!(outbox.due_for_nostr(100 + NOSTR_FAILOVER_SECS - 1).is_empty());
+        let due = outbox.due_for_nostr(100 + NOSTR_FAILOVER_SECS);
+        assert_eq!(due, [("bob".to_string(), "mesh".to_string(), "hi".to_string())]);
+        assert!(outbox.over_nostr("nostr") && !outbox.over_nostr("mesh"));
+        outbox.mark_over_nostr("mesh");
+        assert!(outbox.over_nostr("mesh") && !outbox.over_nostr("late"));
+        assert_eq!(outbox.due_for_nostr(102 + NOSTR_FAILOVER_SECS).len(), 1, "only carol's is left");
+        assert!(outbox.holds("mesh"), "failover keeps it until acked");
+        assert!(outbox.due_for_nostr(0).is_empty(), "a clock that went back fails nothing over");
     }
 }

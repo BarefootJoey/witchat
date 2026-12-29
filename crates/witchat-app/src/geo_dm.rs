@@ -5,7 +5,7 @@
 
 use crate::ledger::Ledger;
 use crate::mesh_worker::{Delivery, UiEvent};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
@@ -29,6 +29,8 @@ pub struct GeoDms {
     received_order: VecDeque<String>,
     /// Shown before a restart; relays replay a day of wraps.
     seen: Arc<Ledger>,
+    /// Location pubkeys the user blocked: nothing from them is shown or acked.
+    blocked: HashSet<String>,
     inbound: GeoDmIn,
     evt_tx: Sender<UiEvent>,
 }
@@ -41,9 +43,14 @@ impl GeoDms {
             received: HashMap::new(),
             received_order: VecDeque::new(),
             seen,
+            blocked: HashSet::new(),
             inbound,
             evt_tx,
         }
+    }
+
+    pub fn set_blocked(&mut self, pubkeys: Vec<String>) {
+        self.blocked = pubkeys.into_iter().map(|k| k.to_lowercase()).collect();
     }
 
     /// Start listening for DMs to our key in `cell`.
@@ -95,10 +102,18 @@ impl GeoDms {
         true
     }
 
+    /// Block check, then dedupe, then the ack (iOS, upstream #1718): a
+    /// blocked sender learns nothing, not even that the DM arrived.
     pub fn on_inbound(&mut self, cell: String, dm: InboundDm) {
-        match dm.payload.kind {
+        if self.blocked.contains(&dm.sender_hex.to_lowercase()) {
+            tracing::debug!(%cell, sender = %dm.sender_hex.get(..8).unwrap_or_default(), "geo dm: blocked sender dropped");
+            return;
+        }
+        // Group traffic is the core's; never from a location channel.
+        let Some(payload) = dm.noise().cloned() else { return };
+        match payload.kind {
             NoisePayloadType::PrivateMessage => {
-                let Some(pm) = PrivateMessage::decode(&dm.payload.body) else {
+                let Some(pm) = PrivateMessage::decode(&payload.body) else {
                     return;
                 };
                 if self.seen.contains(&pm.message_id) {
@@ -126,8 +141,8 @@ impl GeoDms {
             }
             NoisePayloadType::Delivered | NoisePayloadType::ReadReceipt => {
                 let state =
-                    if dm.payload.kind == NoisePayloadType::Delivered { Delivery::Delivered } else { Delivery::Read };
-                let message_id = String::from_utf8_lossy(&dm.payload.body).into_owned();
+                    if payload.kind == NoisePayloadType::Delivered { Delivery::Delivered } else { Delivery::Read };
+                let message_id = String::from_utf8_lossy(&payload.body).into_owned();
                 let _ = self.evt_tx.send(UiEvent::Receipt { message_id, state });
             }
             other => tracing::debug!(?other, "geo dm: payload type not used over relays"),
@@ -179,5 +194,35 @@ impl Drop for GeoDms {
         for (_, (_, task)) in self.boxes.drain() {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use witchat_nostr::embedded::{Carried, Embedded};
+
+    fn dm(sender: &str, id: &str) -> InboundDm {
+        let body = PrivateMessage { message_id: id.into(), content: "hi".into() }.encode().unwrap();
+        InboundDm {
+            sender_hex: sender.into(),
+            payload: Carried::Noise(Embedded { kind: NoisePayloadType::PrivateMessage, body, sender_id: [1; 8] }),
+            sent_at: 1_700_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_sender_is_neither_shown_nor_remembered() {
+        let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+        let (inbound, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut dms = GeoDms::new([7; 32], inbound, Arc::new(Ledger::open(None, 3600)), evt_tx);
+        let (blocked, other) = ("ab".repeat(32), "cd".repeat(32));
+        dms.set_blocked(vec![blocked.to_uppercase()]);
+        dms.on_inbound("u4pruy".into(), dm(&blocked, "M1"));
+        assert!(evt_rx.try_recv().is_err(), "nothing shown");
+        assert!(!dms.received.contains_key("M1"), "not remembered, so not acked or read-receipted");
+        dms.on_inbound("u4pruy".into(), dm(&other, "M2"));
+        assert!(matches!(evt_rx.try_recv(), Ok(UiEvent::GeoDm { .. })));
+        assert!(dms.received.contains_key("M2"));
     }
 }

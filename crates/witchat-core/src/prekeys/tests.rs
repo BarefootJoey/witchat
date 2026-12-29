@@ -135,18 +135,77 @@ fn forged_bundles_are_dropped() {
 }
 
 #[test]
+fn only_verified_bundles_are_relayed() {
+    let (mut bob, thief, mut dave) = (publisher("bob"), router("thief"), router("dave"));
+    let genuine = bob.build_prekey_bundle(false).unwrap();
+    assert!(dave.ingest_packet(genuine.clone()).relay.is_none(), "parked for the announce, not relayed");
+    meet(&bob, &mut dave);
+    assert_eq!(dave.prekeys.bundles.len(), 1, "the drained bundle is cached");
+    meet(&thief, &mut dave);
+
+    let mut resigned = genuine.clone();
+    resigned.timestamp += 1;
+    sign_packet(&mut resigned, thief.identity.signing_key());
+    assert!(dave.ingest_packet(resigned).relay.is_none(), "bad packet signature");
+
+    let mut rehomed = genuine.clone();
+    rehomed.sender_id = thief.identity.sender_id();
+    rehomed.timestamp += 2;
+    sign_packet(&mut rehomed, thief.identity.signing_key());
+    assert!(dave.ingest_packet(rehomed).relay.is_none(), "not from the owner");
+
+    let mut garbled = genuine.clone();
+    garbled.payload = vec![1, 2, 3];
+    garbled.timestamp += 3;
+    sign_packet(&mut garbled, bob.identity.signing_key());
+    assert!(dave.ingest_packet(garbled).relay.is_none(), "undecodable");
+
+    let fresh = bob.build_prekey_bundle(true).unwrap();
+    let relay = dave.ingest_packet(fresh.clone()).relay.expect("a verified bundle relays");
+    assert_eq!(relay.payload, fresh.payload);
+    assert!(relay.ttl < fresh.ttl);
+}
+
+fn filter_claims(asks: &[Packet], packet: &Packet) -> bool {
+    let id = witchat_protocol::gcs::packet_id(packet);
+    asks.iter().any(|ask| {
+        let req = witchat_protocol::RequestSync::decode(&ask.payload).unwrap();
+        witchat_protocol::gcs::Membership::new(req.p, req.m, &req.data).might_contain(&id)
+    })
+}
+
+/// Alice holds Bob's announce and bundle; Eve has just met Alice and asks.
+/// Packet ids hash the wall-clock timestamp, so about 1 run in 128 Eve's
+/// 1% filter wrongly claims Bob's announce and Alice rightly withholds it
+/// (the next round brings it). Those runs start over with fresh keys.
+fn eve_asks_alice() -> (MeshRouter, MeshRouter, MeshRouter, Vec<Packet>) {
+    for _ in 0..16 {
+        let (mut alice, _, bob) = mesh();
+        let bob_announce = bob.build_announce().unwrap();
+        alice.ingest_packet(bob_announce.clone());
+        let mut eve = router("eve");
+        alice.ingest_packet(eve.build_announce().unwrap());
+        let asks = of_type(&meet(&alice, &mut eve).outbox, MessageType::RequestSync);
+        if !filter_claims(&asks, &bob_announce) {
+            return (alice, eve, bob, asks);
+        }
+    }
+    panic!("16 filter false positives in a row");
+}
+
+#[test]
 fn neighbors_learn_bundles_by_gossip_sync() {
-    let (mut alice, _, bob) = mesh();
-    let mut eve = router("eve");
-    let asks = of_type(&meet(&alice, &mut eve).outbox, MessageType::RequestSync);
-    assert_eq!(asks.len(), 3, "public, prekey and fragment rounds");
+    let (mut alice, mut eve, bob, asks) = eve_asks_alice();
+    assert_eq!(asks.len(), 4, "public, prekey, fragment and board rounds");
     let mut to_eve = Vec::new();
     for ask in asks {
         to_eve.extend(alice.ingest_packet(ask).outbox);
     }
     assert!(!of_type(&to_eve, MessageType::PrekeyBundle).is_empty());
+    // Over Alice's link: she is the one Eve asked, not Bob.
+    let via = alice.local_peer_id();
     for p in to_eve {
-        eve.ingest_packet(p);
+        eve.ingest_via(&p.encode(true).unwrap(), Some(&via));
     }
     assert_eq!(eve.prekeys.bundles.len(), 1, "bob's announce came along and bound the bundle");
     assert!(eve.peers.get(&bob.local_peer_id()).is_some());
@@ -204,13 +263,125 @@ fn bundle_store_keeps_used_ids_across_updates() {
         generated_at: at,
         signature: [0; 64],
     };
-    assert!(store.ingest(&bundle(&[1, 2, 3], 10), 10));
-    assert!(!store.ingest(&bundle(&[1, 2, 3], 10), 11), "not newer");
+    assert!(store.ingest(&bundle(&[1, 2, 3], 10), KEY, 10));
+    assert!(!store.ingest(&bundle(&[1, 2, 3], 10), KEY, 11), "not newer");
     assert_eq!(store.assign("M1", &key, 20).unwrap().id, 1);
-    assert!(store.ingest(&bundle(&[1, 2, 3, 4], 30), 30));
+    assert!(store.ingest(&bundle(&[1, 2, 3, 4], 30), KEY, 30));
     assert_eq!(store.assign("M2", &key, 40).unwrap().id, 2, "1 stays used");
     assert_eq!(store.assign("M1", &key, 40).unwrap().id, 1);
     assert!(store.assign("M3", &key, 30 + bundles::MAX_AGE_FOR_SEALING_MS + 1).is_none(), "stale");
     let reloaded = BundleStore::from_saved(store.saved());
     assert_eq!(reloaded.len(), 1);
+}
+
+#[test]
+fn bundle_store_refuses_bundles_outside_the_clock_window() {
+    let mut store = BundleStore::default();
+    let key = [9; 32];
+    let bundle =
+        |at, keys: Vec<Prekey>| PrekeyBundle { noise_static: key, prekeys: keys, generated_at: at, signature: [0; 64] };
+    let one = || vec![Prekey { id: 1, public: [1; 32] }];
+    let now = 100 * bundles::MAX_AGE_FOR_SEALING_MS;
+    assert!(!store.ingest(&bundle(now, Vec::new()), KEY, now), "no keys");
+    assert!(!store.ingest(&bundle(now - bundles::MAX_AGE_FOR_SEALING_MS - 1, one()), KEY, now), "too old");
+    assert!(!store.ingest(&bundle(now + bundles::MAX_FUTURE_SKEW_MS + 1, one()), KEY, now), "too far ahead");
+    assert!(store.ingest(&bundle(now + bundles::MAX_FUTURE_SKEW_MS, one()), KEY, now), "within drift");
+    assert!(!store.ingest(&bundle(now, one()), KEY, now), "an older generation of a fresh bundle");
+    // Clocks settle back: the held generation is now beyond drift, so a
+    // genuine later bundle with a smaller generation replaces it.
+    let later = now - 2 * bundles::MAX_FUTURE_SKEW_MS;
+    assert!(store.ingest(&bundle(later - 1, one()), KEY, later), "a held bundle outside the window yields");
+    assert!(store.assign("M1", &key, later).is_some());
+}
+
+#[test]
+fn bundle_store_forgets_usage_of_regenerated_keys() {
+    let mut store = BundleStore::default();
+    let key = [8; 32];
+    let bundle = |at, keys: &[(u32, u8)]| PrekeyBundle {
+        noise_static: key,
+        prekeys: keys.iter().map(|&(id, k)| Prekey { id, public: [k; 32] }).collect(),
+        generated_at: at,
+        signature: [0; 64],
+    };
+    assert!(store.ingest(&bundle(10, &[(1, 1), (2, 2)]), KEY, 10));
+    assert_eq!(store.assign("M1", &key, 10).unwrap().id, 1);
+    assert_eq!(store.assign("M2", &key, 10).unwrap().id, 2);
+    // A restore minted a fresh key at id 1; id 2 is unchanged.
+    assert!(store.ingest(&bundle(20, &[(1, 9), (2, 2)]), KEY, 20));
+    let reused = store.assign("M3", &key, 20).unwrap();
+    assert_eq!((reused.id, reused.public), (1, [9; 32]), "the new key at id 1 is unused");
+    assert_eq!(store.assign("M2", &key, 20).unwrap().id, 2, "id 2 keeps its message");
+    assert!(store.assign("M4", &key, 20).is_none(), "both keys spent");
+}
+
+/// The signing key a test bundle store verified with.
+const KEY: &[u8] = &[0xaa; 32];
+
+#[test]
+fn a_new_signing_key_replaces_the_held_bundle_and_its_record() {
+    let mut store = BundleStore::default();
+    let noise = [6; 32];
+    let bundle = |at| PrekeyBundle {
+        noise_static: noise,
+        prekeys: vec![Prekey { id: 1, public: [1; 32] }, Prekey { id: 2, public: [2; 32] }],
+        generated_at: at,
+        signature: [0; 64],
+    };
+    let rotated: &[u8] = &[0xbb; 32];
+    assert!(store.ingest(&bundle(20), KEY, 20));
+    assert_eq!(store.assign("M1", &noise, 20).unwrap().id, 1);
+    assert!(store.ingest(&bundle(10), rotated, 21), "an older generation under a new key still replaces");
+    assert_eq!(store.assign("M2", &noise, 21).unwrap().id, 1, "the old sealing record is gone");
+    assert!(!store.ingest(&bundle(10), rotated, 22), "same key, not newer");
+}
+
+#[test]
+fn a_session_proven_signing_key_purges_bundles_verified_under_another() {
+    let mut store = BundleStore::default();
+    let noise = [5; 32];
+    let bundle = PrekeyBundle {
+        noise_static: noise,
+        prekeys: vec![Prekey { id: 1, public: [1; 32] }],
+        generated_at: 10,
+        signature: [0; 64],
+    };
+    assert!(store.ingest(&bundle, KEY, 10));
+    assert!(!store.invalidate(&noise, KEY), "the proven key verified it");
+    assert_eq!(store.len(), 1);
+    assert!(store.invalidate(&noise, &[0xbb; 32]));
+    assert!(store.is_empty());
+    assert!(store.assign("M1", &noise, 10).is_none());
+}
+
+/// Run a Noise handshake from `a` to `b` until both outboxes drain.
+fn secure(a: &mut MeshRouter, b: &mut MeshRouter) {
+    let mut to_b = vec![a.ensure_session(&b.local_peer_id()).unwrap()];
+    for _ in 0..10 {
+        let mut to_a = Vec::new();
+        for p in std::mem::take(&mut to_b) {
+            to_a.extend(b.ingest_packet(p).outbox);
+        }
+        for p in to_a {
+            to_b.extend(a.ingest_packet(p).outbox);
+        }
+        if to_b.is_empty() {
+            break;
+        }
+    }
+    assert!(a.sessions.is_ready(&b.local_peer_id()));
+}
+
+#[test]
+fn a_session_keeps_the_owners_bundle_and_drops_one_signed_by_another_key() {
+    let (mut alice, _, mut bob) = mesh();
+    secure(&mut alice, &mut bob);
+    assert_eq!(alice.prekeys.bundles.len(), 1, "bob's own key verified it");
+
+    let (mut alice, _, mut bob) = mesh();
+    let packet = bob.build_prekey_bundle(true).unwrap();
+    let held = PrekeyBundle::decode(&packet.payload).unwrap();
+    assert!(alice.prekeys.bundles.ingest(&held, &[0xbb; 32], now_millis()), "as if verified by another key");
+    secure(&mut alice, &mut bob);
+    assert!(alice.prekeys.bundles.is_empty(), "the session named bob's real key");
 }

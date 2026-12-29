@@ -87,7 +87,7 @@ pub fn set_verbose(on: bool) {
 
 pub fn init(verbose: bool) -> Result<PathBuf> {
     let dir = app_dirs::data_local_dir().context("no per-user data folder")?.join("logs");
-    fs::create_dir_all(&dir)?;
+    crate::private_file::create_dir_all(&dir)?;
 
     let appender = tracing_appender::rolling::RollingFileAppender::builder()
         .rotation(tracing_appender::rolling::Rotation::DAILY)

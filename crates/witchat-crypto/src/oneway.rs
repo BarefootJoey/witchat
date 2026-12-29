@@ -121,4 +121,22 @@ mod tests {
         assert!(open_courier(&sealed, &bob.noise_secret_bytes()).is_err());
         assert!(matches!(open_courier(&sealed[..10], &bob.noise_secret_bytes()), Err(NoiseError::ShortCiphertext)));
     }
+
+    #[test]
+    fn size_limits_are_inclusive() {
+        let (alice, bob) = (Identity::generate("t"), Identity::generate("t"));
+        let (mine, theirs) = (alice.noise_secret_bytes(), bob.noise_secret_bytes());
+        let biggest = MAX_NOISE_MESSAGE - OVERHEAD;
+        let sealed = seal_courier(&vec![1u8; biggest], &bob.noise_public(), &mine).unwrap();
+        assert_eq!(sealed.len(), MAX_NOISE_MESSAGE);
+        assert_eq!(open_courier(&sealed, &theirs).unwrap().0.len(), biggest);
+        let over = seal_courier(&vec![1u8; biggest + 1], &bob.noise_public(), &mine);
+        assert!(matches!(over, Err(NoiseError::TooLarge(_))));
+        let mut long = sealed;
+        long.push(0);
+        assert!(matches!(open_courier(&long, &theirs), Err(NoiseError::TooLarge(_))));
+        let exact = open_courier(&[0u8; OVERHEAD], &theirs);
+        assert!(exact.is_err() && !matches!(exact, Err(NoiseError::ShortCiphertext)), "long enough to try");
+        assert!(matches!(open_courier(&[0u8; OVERHEAD - 1], &theirs), Err(NoiseError::ShortCiphertext)));
+    }
 }

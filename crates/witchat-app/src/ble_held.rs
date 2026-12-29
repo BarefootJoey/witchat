@@ -47,17 +47,20 @@ fn take_from(path: &Path) -> Vec<String> {
     phones.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
 }
 
-/// The recorded phones Windows still reports connected right now.
-pub async fn still_held() -> Vec<String> {
-    let phones = take();
-    if phones.is_empty() {
-        return phones;
+/// The phones the last exit left held, and those Windows still reports
+/// connected right now.
+pub async fn check() -> (Vec<String>, Vec<String>) {
+    let recorded = take();
+    if recorded.is_empty() {
+        return (recorded, Vec::new());
     }
-    tokio::task::spawn_blocking(move || {
+    let phones = recorded.clone();
+    let still = tokio::task::spawn_blocking(move || {
         phones.into_iter().filter(|p| witchat_ble::radio::os_connected(p) == Some(true)).collect()
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_default();
+    (recorded, still)
 }
 
 #[cfg(test)]

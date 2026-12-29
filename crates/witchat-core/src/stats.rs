@@ -64,4 +64,31 @@ mod tests {
         map.insert("duplicate", 5);
         assert_eq!(MeshStats::line(&map), "duplicate=5 not_for_us=2");
     }
+
+    #[test]
+    fn totals_add_up_every_reason() {
+        let mut stats = MeshStats::default();
+        stats.received.insert("announce", 2);
+        stats.received.insert("message", 3);
+        stats.drops.insert("duplicate", 4);
+        stats.drops.insert("stale", 5);
+        assert_eq!((stats.received_total(), stats.dropped_total()), (5, 9));
+        assert_eq!(MeshStats::default().received_total(), 0);
+    }
+
+    #[test]
+    fn the_router_counts_arrivals_and_adds_sync_and_relay_figures() {
+        let mut router = MeshRouter::new(witchat_crypto::Identity::generate("alice"));
+        router.count_received("message");
+        router.count_received("message");
+        router.count_received("announce");
+        router.relayed_for.insert("someone".into());
+        let alice = MeshRouter::new(witchat_crypto::Identity::generate("bob"));
+        router.ingest_packet(alice.build_announce().unwrap());
+        let stats = router.stats();
+        assert_eq!(stats.received.get("message"), Some(&2));
+        assert_eq!(stats.relayed_for, 2, "the one set here and bob, whose announce was relayed");
+        assert_eq!(stats.sync, router.sync_stats());
+        assert_eq!(stats.sync.held_announces, 1);
+    }
 }

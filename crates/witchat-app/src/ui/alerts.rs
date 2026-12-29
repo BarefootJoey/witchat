@@ -47,6 +47,29 @@ impl Background {
         self.tray.is_some()
     }
 
+    /// The tray menu's top line, from the once-a-minute health tick.
+    pub(super) fn show_status(&self, nearby: usize, relays_online: Option<bool>) {
+        if let Some(tray) = &self.tray {
+            tray.show_status(&super::tray::status_line(nearby, relays_online));
+        }
+    }
+
+    /// Keep the tray's "Mute notifications" check in step with the setting.
+    pub(super) fn show_muted(&self, muted: bool) {
+        if let Some(tray) = &self.tray {
+            tray.show_muted(muted);
+        }
+    }
+
+    /// Flash the taskbar for what would toast (a private message, mention or
+    /// group line queued this tick) or an urgent notice, and never while
+    /// notifications are off or the window sits in the tray. Other unread
+    /// lines only count in the sidebar. Call before `background_tick` drains
+    /// the queue.
+    pub(super) fn should_flash(&self, urgent: bool, notifications_off: bool) -> bool {
+        flash_due(!self.pending.is_empty(), urgent, notifications_off, self.hidden)
+    }
+
     pub(super) fn can_notify(&self) -> bool {
         self.notifier.is_some()
     }
@@ -62,8 +85,31 @@ impl Background {
     }
 }
 
+/// The key `conv`'s mute is kept under: a private chat's `fingerprint`, a
+/// group's `group:<id>`; channels and `#mesh` are not muted per chat.
+fn mute_key(conv: &Conversation, fingerprint: Option<String>) -> Option<String> {
+    match conv {
+        Conversation::Dm(_) => fingerprint,
+        Conversation::Group(id) => Some(crate::social_local::group_key(id)),
+        _ => None,
+    }
+}
+
+fn flash_due(alerted: bool, urgent: bool, notifications_off: bool, hidden: bool) -> bool {
+    (alerted || urgent) && !notifications_off && !hidden
+}
+
 impl App {
     pub(super) fn alert(&mut self, conv: Conversation, body: String) {
+        // iOS `notifyPrivateMessage` returns early for a muted chat; a muted
+        // group stays quiet the same way (no toast, no taskbar flash).
+        let fingerprint = match &conv {
+            Conversation::Dm(id) => self.fingerprint_of(id),
+            _ => None,
+        };
+        if mute_key(&conv, fingerprint).is_some_and(|key| self.social.is_muted(&key)) {
+            return;
+        }
         self.background.pending.push((conv, body));
     }
 
@@ -92,6 +138,10 @@ impl App {
         for action in actions {
             tasks.push(match action {
                 TrayAction::Open => self.show_window(),
+                TrayAction::ToggleMute => {
+                    self.set_notifications_off(!self.social.notifications_off);
+                    Task::none()
+                }
                 TrayAction::Quit => self.quit(),
             });
         }
@@ -112,6 +162,14 @@ impl App {
         if self.background.targets.len() > 64 {
             self.background.targets.retain(|t, _| tag.wrapping_sub(*t) < 64);
         }
+    }
+
+    /// One switch for Settings and the tray menu: saved, and both show it.
+    pub(super) fn set_notifications_off(&mut self, off: bool) {
+        self.social.notifications_off = off;
+        self.save_social();
+        self.background.show_muted(off);
+        tracing::info!(muted = off, "notifications: switched");
     }
 
     /// The process ends right after `iced::exit`, so Bluetooth is released first.
@@ -194,4 +252,52 @@ fn toast_group(conv: &Conversation) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     conv.hash(&mut hasher);
     format!("c{:x}", hasher.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{flash_due, mute_key, Background};
+
+    #[test]
+    fn a_private_chat_mutes_by_fingerprint_a_group_by_its_key() {
+        let fp = || Some("ab12".to_string());
+        assert_eq!(mute_key(&Conversation::Dm("p".into()), fp()), fp());
+        assert_eq!(mute_key(&Conversation::Dm("p".into()), None), None);
+        assert_eq!(mute_key(&Conversation::Group("crew".into()), fp()), Some("group:crew".into()));
+        assert_eq!(mute_key(&Conversation::Mesh, fp()), None);
+        assert_eq!(mute_key(&Conversation::Geo("9q8yy".into()), fp()), None);
+    }
+    use crate::inbox::Conversation;
+    use std::collections::HashMap;
+
+    fn background(pending: usize) -> Background {
+        Background {
+            notifier: None,
+            tray: None,
+            pending: vec![(Conversation::Mesh, "x mentioned you in #mesh".into()); pending],
+            targets: HashMap::new(),
+            next_tag: 0,
+            last_toast: HashMap::new(),
+            focused: false,
+            hidden: false,
+            told_about_tray: false,
+            autostart: false,
+        }
+    }
+
+    #[test]
+    fn a_queued_toast_flashes_unless_notifications_are_off() {
+        assert!(background(1).should_flash(false, false));
+        assert!(!background(0).should_flash(false, false), "nothing queued");
+        assert!(!background(1).should_flash(false, true));
+    }
+
+    #[test]
+    fn the_taskbar_flashes_only_for_what_would_toast_and_never_muted_or_in_the_tray() {
+        assert!(flash_due(true, false, false, false), "a private message, mention or group line");
+        assert!(flash_due(false, true, false, false), "an urgent notice");
+        assert!(!flash_due(false, false, false, false), "plain unread #mesh or location lines");
+        assert!(!flash_due(true, true, true, false), "notifications off (tray Mute or settings)");
+        assert!(!flash_due(true, true, false, true), "hidden in the tray");
+    }
 }

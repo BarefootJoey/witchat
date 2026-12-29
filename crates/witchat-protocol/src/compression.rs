@@ -1,8 +1,12 @@
-//! zlib/DEFLATE matching Apple `COMPRESSION_ZLIB` as used by `CompressionUtil.swift`.
+//! Raw DEFLATE on the wire, with legacy zlib decoding.
+//!
+//! [Apple's COMPRESSION_ZLIB](https://developer.apple.com/documentation/compression/compression_zlib)
+//! uses raw DEFLATE.
 
-use crate::constants::{COMPRESSION_THRESHOLD, MAX_DEFLATE_RATIO};
+use crate::constants::{COMPRESSION_THRESHOLD, MAX_DEFLATE_RATIO, MAX_MEDIA_DEFLATE_RATIO};
+use crate::message_type::MessageType;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
-use flate2::write::{DeflateEncoder, ZlibEncoder};
+use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use std::io::{Read, Write};
 
@@ -15,22 +19,38 @@ pub fn should_compress(data: &[u8]) -> bool {
     (unique as f64 / sample) < 0.9
 }
 
-pub fn compress(data: &[u8]) -> Option<Vec<u8>> {
+/// How far a packet of this type may inflate, as iOS v2.1.3
+/// `PacketPayloadLimits.maxDeflateRatio(forType:)`.
+pub fn max_deflate_ratio(type_id: u8) -> usize {
+    if type_id == MessageType::FileTransfer as u8 || type_id == MessageType::NoiseEncrypted as u8 {
+        MAX_MEDIA_DEFLATE_RATIO
+    } else {
+        MAX_DEFLATE_RATIO
+    }
+}
+
+/// `original` bytes from `compressed` is a ratio the receiver accepts.
+fn within_ratio(original: usize, compressed: usize, ratio: usize) -> bool {
+    original <= compressed.saturating_mul(ratio)
+}
+
+/// The payload compressed for a packet of `type_id`, or nothing when that
+/// does not pay or would inflate past the type's ratio: a v2.1.3 phone drops
+/// such a packet, so it goes out uncompressed, as iOS sends it.
+pub fn compress(data: &[u8], type_id: u8) -> Option<Vec<u8>> {
     if data.len() < COMPRESSION_THRESHOLD {
         return None;
     }
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(data).ok()?;
-    let out = encoder.finish().ok()?;
-    if out.is_empty() || out.len() >= data.len() {
+    let out = compress_raw(data)?;
+    if out.is_empty() || out.len() >= data.len() || !within_ratio(data.len(), out.len(), max_deflate_ratio(type_id)) {
         None
     } else {
         Some(out)
     }
 }
 
-pub fn decompress(compressed: &[u8], original_size: usize) -> Option<Vec<u8>> {
-    if original_size > compressed.len().saturating_mul(MAX_DEFLATE_RATIO) {
+pub fn decompress(compressed: &[u8], original_size: usize, type_id: u8) -> Option<Vec<u8>> {
+    if !within_ratio(original_size, compressed.len(), max_deflate_ratio(type_id)) {
         return None;
     }
     if let Some(out) = try_zlib(compressed, original_size) {
@@ -55,7 +75,7 @@ fn read_exactly(reader: impl Read, size: usize) -> Option<Vec<u8>> {
     (out.len() == size).then_some(out)
 }
 
-/// Used only by tests that want a known-compressed payload.
+/// Encode raw DEFLATE independently of the packet compression policy.
 pub fn compress_raw(data: &[u8]) -> Option<Vec<u8>> {
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(data).ok()?;
@@ -63,22 +83,5 @@ pub fn compress_raw(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn zlib_and_raw_deflate_roundtrip() {
-        let text = b"bitchat ".repeat(40);
-        assert_eq!(decompress(&compress(&text).unwrap(), text.len()).unwrap(), text);
-        assert_eq!(decompress(&compress_raw(&text).unwrap(), text.len()).unwrap(), text);
-        assert!(decompress(&compress(&text).unwrap(), text.len() - 1).is_none());
-    }
-
-    #[test]
-    fn a_bomb_is_refused_without_inflating_it() {
-        let bomb = compress(&vec![0u8; 8 << 20]).unwrap();
-        assert!(bomb.len() * MAX_DEFLATE_RATIO >= 1000, "declared size must pass the ratio check");
-        assert!(decompress(&bomb, 1000).is_none());
-        assert!(read_exactly(std::io::repeat(0), 1000).is_none(), "an endless stream must stop at the cap");
-    }
-}
+#[path = "compression_tests.rs"]
+mod tests;

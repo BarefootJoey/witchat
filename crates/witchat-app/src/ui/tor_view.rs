@@ -2,11 +2,12 @@
 //! already running on this PC (Tor Browser or the Tor service) through its
 //! SOCKS port instead of embedding one.
 
-use super::panel::{note, setting_with, toggle, PanelMsg};
+use super::cards;
+use super::panel::{note, setting_with, PanelMsg};
 use super::{App, Message};
 use crate::mesh_worker::Command;
 use crate::theme;
-use iced::widget::{button, rich_text, row, span, text, text_input};
+use iced::widget::{rich_text, row, span, text, text_input};
 use iced::{Alignment, Element};
 use witchat_nostr::{TorHealth, Transport, TOR_BROWSER_PROXY};
 
@@ -65,46 +66,50 @@ impl App {
     }
 
     fn apply_tor(&mut self, proxy: Option<String>) {
-        if let Err(err) = Transport::from_setting(proxy.as_deref()) {
-            self.panel.tor.error = Some(err);
-            return;
+        let transport = match Transport::from_setting(proxy.as_deref()) {
+            Ok(transport) => transport,
+            Err(err) => {
+                self.panel.tor.error = Some(err);
+                return;
+            }
+        };
+        if proxy != self.social.tor_proxy {
+            self.social.tor_proxy = proxy;
+            self.panel.tor = TorState::default();
+            self.send(Command::Tor(transport));
+            // The worker rebuilt its relay clients; give them our lists again.
+            self.push_contacts();
+            tracing::info!(tor = self.tor_on(), "settings: relay route changed");
         }
-        if proxy == self.social.tor_proxy {
-            return;
-        }
-        self.social.tor_proxy = proxy.clone();
-        self.panel.tor = TorState::default();
-        self.save_social();
-        self.send(Command::Tor(proxy));
-        // The worker rebuilt its relay clients; give them our lists again.
-        self.push_contacts();
-        self.send(Command::Relays(self.social.relays.clone()));
-        tracing::info!(tor = self.tor_on(), "settings: relay route changed");
+        // Apply the route even when the disk is unavailable. Pressing "use"
+        // again retries persistence without reconnecting.
+        self.panel.tor.error = self.social.save(&self.social_path).err().map(|err| {
+            format!("could not save the Tor setting for the next launch. check it before restarting. {err}")
+        });
     }
 
     pub(super) fn tor_section(&self) -> Vec<Element<'_, Message>> {
         let msg = |m: TorMsg| Message::Panel(PanelMsg::Tor(m));
-        let state = if self.tor_on() { "on" } else { "off" };
-        let mut items =
-            vec![setting_with("route relays through tor", tor_about(), Some(toggle(state, msg(TorMsg::Toggle))))];
+        let switch = cards::switch(self.tor_on(), msg(TorMsg::Toggle));
+        let mut items = vec![setting_with("route relays through tor", tor_about(), Some(switch))];
         items.push(
             row![
-                text("proxy").size(12).color(theme::GRAY),
+                text("proxy").size(12).color(theme::p().gray),
                 text_input(TOR_BROWSER_PROXY, self.tor_draft())
                     .on_input(move |v| msg(TorMsg::Draft(v)))
                     .on_submit(msg(TorMsg::Apply))
                     .size(13)
                     .padding([4, 8])
                     .width(180)
-                    .style(theme::composer),
-                button(text("use").size(12)).on_press(msg(TorMsg::Apply)).padding([4, 12]).style(theme::accent_button),
+                    .style(theme::field),
+                cards::small_button("use", msg(TorMsg::Apply)),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
             .into(),
         );
         if let Some(err) = &self.panel.tor.error {
-            items.push(text(err.clone()).size(12).color(theme::WARN).into());
+            items.push(text(err.clone()).size(12).color(theme::p().warn).into());
         }
         let (line, color) = self.tor_status();
         items.push(text(line).size(12).color(color).into());
@@ -118,27 +123,27 @@ impl App {
     /// One line for settings and the location sheet.
     pub(super) fn tor_status(&self) -> (String, iced::Color) {
         let Some(proxy) = &self.social.tor_proxy else {
-            return (TOR_OFF_WARNING.into(), theme::ALERT);
+            return (TOR_OFF_WARNING.into(), theme::p().alert);
         };
         match self.panel.tor.health {
-            Some(TorHealth::Ready) => (format!("tor is on via {proxy}: relays see tor's address, not yours."), theme::VERIFIED),
+            Some(TorHealth::Ready) => (format!("tor is on via {proxy}: relays see tor's address, not yours."), theme::p().verified),
             Some(TorHealth::Building) => (
                 format!("tor at {proxy} is reconnecting to the tor network; relays wait for it. after tor sits idle or the PC sleeps this can take a few minutes."),
-                theme::WARN,
+                theme::p().warn,
             ),
             Some(TorHealth::Down) => (
                 format!("tor is on, but nothing answers at {proxy}: relay traffic is paused. start Tor Browser or the tor service."),
-                theme::WARN,
+                theme::p().warn,
             ),
-            None => (format!("tor is on via {proxy}: checking tor…"), theme::GRAY),
+            None => (format!("tor is on via {proxy}: checking tor…"), theme::p().gray),
         }
     }
 }
 
 fn tor_about() -> Element<'static, Message> {
-    let gray = |s: &'static str| span(s).color(theme::GRAY);
+    let gray = |s: &'static str| span(s).color(theme::p().gray);
     let link = |label: &'static str, url: &'static str| {
-        span(label).color(theme::GREEN).underline(true).link(Message::OpenUrl(url.to_string()))
+        span(label).color(theme::p().green).underline(true).link(Message::OpenUrl(url.to_string()))
     };
     rich_text([
         gray(

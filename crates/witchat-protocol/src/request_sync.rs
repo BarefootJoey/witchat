@@ -39,7 +39,10 @@ pub fn sync_bit(ty: MessageType) -> Option<u32> {
         MessageType::Fragment => 5,
         MessageType::RequestSync => 6,
         MessageType::FileTransfer => 7,
+        MessageType::BoardPost => 8,
         MessageType::PrekeyBundle => 9,
+        // iOS v2.1.3: the types field widens to two bytes.
+        MessageType::GroupMessage => 10,
         _ => return None,
     })
 }
@@ -167,73 +170,5 @@ fn put_tlv(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn types_and_since_roundtrip_like_ios() {
-        let ask = RequestSync {
-            p: 7,
-            m: 384,
-            data: vec![1, 2],
-            types: Some(PUBLIC_MESSAGES),
-            since: Some(0x0102),
-            fragment_ids: None,
-        };
-        let wire = ask.encode();
-        assert_eq!(
-            wire,
-            [
-                &[0x01, 0, 1, 7][..],
-                &[0x02, 0, 4, 0, 0, 1, 0x80],
-                &[0x03, 0, 2, 1, 2],
-                &[0x04, 0, 1, 0x03],
-                &[0x05, 0, 8, 0, 0, 0, 0, 0, 0, 1, 2],
-            ]
-            .concat()
-        );
-        assert_eq!(RequestSync::decode(&wire), Some(ask));
-        let wide = RequestSync { types: Some(1 << 9), ..RequestSync::empty_ask() };
-        assert_eq!(&wide.encode()[wide.encode().len() - 5..], &[0x04, 0, 2, 0x00, 0x02], "bit 9 widens to two bytes");
-    }
-
-    #[test]
-    fn missing_types_mean_public_messages() {
-        let ask = RequestSync::empty_ask();
-        assert!(ask.wants(MessageType::Announce) && ask.wants(MessageType::Message));
-        assert!(!ask.wants(MessageType::Fragment));
-        assert!(!ask.wants(MessageType::CourierEnvelope), "never gossiped");
-    }
-
-    #[test]
-    fn fragment_ids_travel_as_ios_hex_list() {
-        let ids = vec![[0xAB; 8], [1, 2, 3, 4, 5, 6, 7, 8]];
-        let ask = RequestSync { fragment_ids: Some(ids.clone()), ..RequestSync::empty_ask() };
-        let wire = ask.encode();
-        let tail = b"abababababababab,0102030405060708";
-        assert_eq!(&wire[wire.len() - tail.len() - 3..wire.len() - tail.len()], &[0x06, 0, tail.len() as u8]);
-        assert!(wire.ends_with(tail));
-        assert_eq!(RequestSync::decode(&wire).unwrap().fragment_ids, Some(ids));
-
-        let mut messy = RequestSync::empty_ask().encode();
-        let text = b"zz,0102030405060708,0102030405060708,abc";
-        messy.extend_from_slice(&[0x06, 0, text.len() as u8]);
-        messy.extend_from_slice(text);
-        assert_eq!(
-            RequestSync::decode(&messy).unwrap().fragment_ids,
-            Some(vec![[1, 2, 3, 4, 5, 6, 7, 8]]),
-            "bad tokens skipped"
-        );
-
-        let many = RequestSync { fragment_ids: Some(vec![[7; 8]; 70]), ..RequestSync::empty_ask() };
-        let tlv_len = many.encode().len() - RequestSync::empty_ask().encode().len() - 3;
-        assert_eq!(tlv_len, MAX_FRAGMENT_IDS * 17 - 1);
-    }
-
-    #[test]
-    fn rejects_out_of_range_p() {
-        let mut ask = RequestSync::empty_ask();
-        ask.p = 33;
-        assert_eq!(RequestSync::decode(&ask.encode()), None);
-    }
-}
+#[path = "request_sync_tests.rs"]
+mod tests;

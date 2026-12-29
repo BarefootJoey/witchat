@@ -285,6 +285,26 @@ mod tests {
     }
 
     #[test]
+    fn a_response_to_another_nonce_is_ignored_even_when_signed() {
+        let (mut alice, bob) = pair();
+        let qr = check_qr(&bob.my_verification_qr(None, NOW), NOW).unwrap();
+        let (peer, _) = alice.begin_qr_verification(&qr).unwrap();
+        let other = [9u8; 16];
+        let noise = hex::encode(bob.identity.noise_public());
+        let sig = bob.identity.signing_key().sign(&verify::response_message(&noise, &other));
+        let mut out = Ingest::default();
+        alice.on_verify_response(&peer, &verify::encode_response(&noise, &other, &sig.to_bytes()), &mut out);
+        assert!(out.events.is_empty());
+        assert!(alice.dm.qr.pending.contains_key(&peer.hex), "the challenge still stands");
+    }
+
+    #[test]
+    fn errors_read_as_text() {
+        assert_eq!(QrError::Invalid.to_string(), "invalid or expired QR payload");
+        assert_eq!(QrError::NoPeer.to_string(), "could not find matching peer");
+    }
+
+    #[test]
     fn unknown_noise_key_finds_no_peer() {
         let (mut alice, _) = pair();
         let stranger = MeshRouter::new(Identity::generate("carol"));

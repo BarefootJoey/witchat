@@ -133,6 +133,10 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>, String> {
         let end = data.windows(2).position(|w| w == b"\r\n").ok_or("chunk size line missing")?;
         let size_line = std::str::from_utf8(&data[..end]).map_err(|_| "bad chunk size")?;
         let size_hex = size_line.split(';').next().unwrap_or_default().trim();
+        // `from_str_radix` alone would accept a leading `+`.
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("bad chunk size".into());
+        }
         let size = usize::from_str_radix(size_hex, 16).map_err(|_| "bad chunk size")?;
         data = &data[end + 2..];
         if size == 0 {
@@ -159,6 +163,14 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_or_empty_chunk_size_is_refused() {
+        for size in ["+5", "-0", "", " "] {
+            let body = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nhello\r\n0\r\n\r\n");
+            assert!(parse_response(body.as_bytes(), 100).is_err(), "{size:?}");
+        }
+    }
+
+    #[test]
     fn redirects_errors_and_oversize_are_refused() {
         let moved = b"HTTP/1.1 301 Moved\r\nLocation: https://evil.example/\r\n\r\n";
         assert!(parse_response(moved, 100).is_err());
@@ -170,3 +182,7 @@ mod tests {
         assert!(parse_response(gzip, 100).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "https_get_tests.rs"]
+mod bounds_tests;

@@ -182,6 +182,13 @@ pub fn record_failure(url: &str, why: &str) {
     with(|r| r.failed(url, why, Instant::now()));
 }
 
+/// [`record_failure`] at `now`, so a test can bench a relay without waiting
+/// out [`SAME_OUTAGE`] between failures.
+#[cfg(test)]
+pub(crate) fn record_failure_at(url: &str, why: &str, now: Instant) {
+    with(|r| r.failed(url, why, now));
+}
+
 pub fn is_usable(url: &str) -> bool {
     with(|r| r.usable(url, Instant::now()))
 }
@@ -252,3 +259,7 @@ mod tests {
         assert!(r.usable("wss://never.seen", t));
     }
 }
+
+#[cfg(test)]
+#[path = "relay_health_tests.rs"]
+mod bounds_tests;

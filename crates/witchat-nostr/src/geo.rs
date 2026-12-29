@@ -4,6 +4,7 @@
 //! `GeoRelayDirectory` we use the 5 relays closest to the cell's center from
 //! the bitchat relay directory ([`crate::relay_directory`]), ties broken by host.
 
+use crate::bounded_set::BoundedSet;
 use crate::kdf::hmac_sha256;
 use crate::transport::Transport;
 use crate::NostrError;
@@ -18,7 +19,11 @@ const RELAYS_PER_CELL: usize = 5;
 const POW_BITS: NonZeroU8 = NonZeroU8::new(8).unwrap();
 const BASE32: &[u8] = b"0123456789bcdefghjkmnpqrstuvwxyz";
 const HISTORY_LIMIT: usize = 200;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// iOS `uiProcessedNostrEventsCap` for geohash events (kinds 20000 and
+/// 20001). History replays only the latest `HISTORY_LIMIT`, so an id old
+/// enough to be dropped is not asked for again.
+const SEEN_CAP: usize = 2_000;
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
 pub(crate) const MESSAGE_KIND: u16 = 20000;
 /// iOS heartbeat: empty content, no nickname; only counts a participant.
@@ -39,6 +44,10 @@ pub struct GeoMessage {
     /// Heard while the location sheet was sampling: count the sender, do
     /// not show the post. Nicknames from kind 20000 still stick.
     pub sample: bool,
+    /// Returned from a relay's storage before its end-of-stored-events: it
+    /// counts as activity at `created_at`, not on arrival (iOS
+    /// `isHistoryReplay`), so an hour of history does not look present.
+    pub history: bool,
 }
 
 pub fn is_valid_geohash(value: &str) -> bool {
@@ -171,10 +180,19 @@ impl Subscriptions {
     }
 }
 
+/// Events of a cell already shown, shared by its relay subscription and
+/// events a mesh gateway carried, so one message shows once. Bounded, so a
+/// window or `--relay` left in a busy cell does not grow without end.
+type Seen = Arc<Mutex<BoundedSet<EventId, SEEN_CAP>>>;
+
+/// Where a cell's relay events go for the gateway: the cell and the event.
+pub type RelayTap = mpsc::UnboundedSender<(String, Event)>;
+
 pub struct GeoChannel {
     client: Client,
     keys: Keys,
     subscriptions: Subscriptions,
+    seen: Seen,
     pub geohash: String,
 }
 
@@ -197,46 +215,80 @@ impl GeoChannel {
         tracing::info!(%geohash, ?relays, "geo: joining channel");
         client.connect().await;
         let subscriptions = Subscriptions::default();
-        tokio::spawn(maintain_cell(client.clone(), geohash.clone(), subscriptions.clone()));
-        Ok(Self { client, keys, subscriptions, geohash })
+        tokio::spawn(maintain_cell(
+            client.clone(),
+            geohash.clone(),
+            subscriptions.clone(),
+            CONNECT_TIMEOUT,
+            MAINTAIN_EVERY,
+        ));
+        Ok(Self { client, keys, subscriptions, seen: Seen::default(), geohash })
     }
 
     /// [`Self::open`], then wait for the first relay, for one-shot senders.
     pub async fn connect(geohash: &str, keys: Keys, transport: Transport) -> Result<Self, NostrError> {
-        let channel = Self::open(geohash, keys, transport).await?;
-        if !wait_for_any(&channel.client, CONNECT_TIMEOUT).await {
-            let geohash = channel.geohash.clone();
-            channel.disconnect().await;
+        Self::open(geohash, keys, transport).await?.up_within(CONNECT_TIMEOUT).await
+    }
+
+    /// This channel once a relay is up within `timeout`; otherwise closed.
+    async fn up_within(self, timeout: Duration) -> Result<Self, NostrError> {
+        if !wait_for_any(&self.client, timeout).await {
+            let geohash = self.geohash.clone();
+            self.disconnect().await;
             return Err(NostrError::Other(format!("no relay reachable for #{geohash}")));
         }
-        Ok(channel)
+        Ok(self)
     }
 
     pub async fn subscribe(&self) -> Result<mpsc::UnboundedReceiver<GeoMessage>, NostrError> {
+        self.subscribe_tapped(None).await
+    }
+
+    /// [`Self::subscribe`], also handing each new chat event to `tap`, for
+    /// a gateway to rebroadcast onto the mesh.
+    pub async fn subscribe_tapped(
+        &self,
+        tap: Option<RelayTap>,
+    ) -> Result<mpsc::UnboundedReceiver<GeoMessage>, NostrError> {
         let filter = Filter::new()
             .kinds([Kind::Custom(MESSAGE_KIND), Kind::Custom(PRESENCE_KIND)])
             .custom_tag(SingleLetterTag::LOWERCASE_G, self.geohash.clone())
             .limit(HISTORY_LIMIT);
-        let mut notifications = self.client.notifications();
-        self.subscriptions.add(filter.clone());
-        self.client.subscribe(filter).await?;
+        let mut notifications = self.subscribe_filter(filter).await?;
         let (tx, rx) = mpsc::unbounded_channel();
         let geohash = self.geohash.clone();
         let me = self.keys.public_key();
+        let seen = self.seen.clone();
         tokio::spawn(async move {
-            let mut seen = std::collections::HashSet::new();
+            let mut stored = StoredDone::default();
             while let Some(notification) = notifications.next().await {
-                if let ClientNotification::Event { event, .. } = notification {
-                    // Our own posts are already shown, but history replays
-                    // them; our own heartbeats still count us, as on iOS.
-                    let own_post = event.pubkey == me && event.kind == Kind::Custom(MESSAGE_KIND);
-                    if own_post || !seen.insert(event.id) {
+                let (relay_url, event) = match notification {
+                    ClientNotification::Event { relay_url, event, .. } => (relay_url, event),
+                    ClientNotification::Message { relay_url, message } => {
+                        if matches!(*message, RelayMessage::EndOfStoredEvents(_)) {
+                            stored.done(&relay_url);
+                        }
                         continue;
                     }
-                    if let Some(msg) = parse_geo(&event, &geohash) {
-                        if tx.send(msg).is_err() {
-                            break;
-                        }
+                    _ => continue,
+                };
+                if !mark_seen(&seen, &event.id) {
+                    continue;
+                }
+                // Mesh-only phones should see our posts too (iOS rebroadcasts
+                // every channel event); the gateway drops stale history.
+                if let Some(tap) = tap.as_ref().filter(|_| event.kind == Kind::Custom(MESSAGE_KIND)) {
+                    let _ = tap.send((geohash.clone(), (*event).clone()));
+                }
+                // Our own posts are already shown, but history replays
+                // them; our own heartbeats still count us, as on iOS.
+                if event.pubkey == me && event.kind == Kind::Custom(MESSAGE_KIND) {
+                    continue;
+                }
+                if let Some(mut msg) = parse_geo(&event, &geohash) {
+                    msg.history = stored.is_history(&relay_url);
+                    if tx.send(msg).is_err() {
+                        break;
                     }
                 }
             }
@@ -247,8 +299,49 @@ impl GeoChannel {
     /// `teleported` unless the cell contains the user's located position,
     /// as iOS tags `["t","teleport"]`.
     pub async fn publish(&self, content: &str, nickname: &str, teleported: bool) -> Result<Published, NostrError> {
-        let event = post_event(&self.keys, &self.geohash, content, nickname, teleported)?;
+        let event = self.build_post(content, nickname, teleported)?;
         self.send(&event).await
+    }
+
+    /// Our signed post, not yet sent: when no relay takes it, a mesh gateway
+    /// can publish the same event.
+    pub fn build_post(&self, content: &str, nickname: &str, teleported: bool) -> Result<Event, NostrError> {
+        let event = post_event(&self.keys, &self.geohash, content, nickname, teleported)?;
+        mark_seen(&self.seen, &event.id);
+        Ok(event)
+    }
+
+    /// Send a finished event to this cell's relays: our own, or one a mesh
+    /// peer deposited with us as its gateway.
+    pub async fn publish_event(&self, event: &Event) -> Result<Published, NostrError> {
+        self.send(event).await
+    }
+
+    /// A verified event a mesh gateway carried, as a message for this cell,
+    /// the first time it is offered (relay copies count too).
+    pub fn carried(&self, event: &Event) -> Option<GeoMessage> {
+        first_offer(&self.seen, event, &self.geohash)
+    }
+
+    /// Subscribes `filter` here and on relays added later; the stream is
+    /// every notification of this cell's connection.
+    pub(crate) async fn subscribe_filter(
+        &self,
+        filter: Filter,
+    ) -> Result<impl StreamExt<Item = ClientNotification> + Send + Unpin, NostrError> {
+        let notifications = self.client.notifications();
+        self.subscriptions.add(filter.clone());
+        self.client.subscribe(filter).await?;
+        Ok(notifications)
+    }
+
+    /// Whether any relay of this cell is up within `timeout`.
+    pub(crate) async fn wait_connected(&self, timeout: Duration) -> bool {
+        wait_for_any(&self.client, timeout).await
+    }
+
+    pub(crate) fn keys(&self) -> &Keys {
+        &self.keys
     }
 
     /// iOS heartbeat: kind 20001, only the `g` tag, empty content, no PoW.
@@ -260,7 +353,7 @@ impl GeoChannel {
 
     /// Relays kept only for reading would make every post wait out their
     /// timeout, so posts skip them.
-    async fn send(&self, event: &Event) -> Result<Published, NostrError> {
+    pub(crate) async fn send(&self, event: &Event) -> Result<Published, NostrError> {
         let targets = writable(&self.client).await;
         if targets.is_empty() {
             return Err(NostrError::Other(format!("no relay for #{} takes posts right now", self.geohash)));
@@ -277,12 +370,28 @@ impl GeoChannel {
         self.client.disconnect().await;
     }
 
+    /// A channel on a client the test set up (a local relay, or none).
+    #[cfg(test)]
+    pub(crate) fn for_test(client: Client, keys: Keys, geohash: &str) -> Self {
+        Self { client, keys, subscriptions: Subscriptions::default(), seen: Seen::default(), geohash: geohash.into() }
+    }
+
     /// Drop relays benched or refusing us and top up from the next nearest
     /// usable ones (they get the subscription), so a long-lived channel
     /// never shrinks to only dead relays.
     pub async fn refresh_relays(&self) {
         refresh_relays(&self.client, &self.geohash, &self.subscriptions).await;
     }
+}
+
+fn first_offer(seen: &Seen, event: &Event, geohash: &str) -> Option<GeoMessage> {
+    let msg = parse_geo(event, geohash)?;
+    mark_seen(seen, &event.id).then_some(msg)
+}
+
+/// True the first time `id` is marked.
+fn mark_seen(seen: &Seen, id: &EventId) -> bool {
+    seen.lock().unwrap_or_else(PoisonError::into_inner).insert(*id)
 }
 
 fn post_event(
@@ -395,16 +504,23 @@ async fn record_states(client: &Client) -> bool {
     true
 }
 
-/// A cell's connection for as long as it is open: the first report, then
-/// every [`MAINTAIN_EVERY`] relays that never came up are counted (and
-/// benched after a streak) and replaced by the next nearest usable ones.
-async fn maintain_cell(client: Client, geohash: String, subscriptions: Subscriptions) {
-    if !report_relays(client.clone(), geohash.clone(), ios_relays_for(&geohash)).await {
+/// A cell's connection for as long as it is open: the first report after
+/// `connect_wait`, then every `every` ([`MAINTAIN_EVERY`]) relays that never
+/// came up are counted (and benched after a streak) and replaced by the next
+/// nearest usable ones.
+async fn maintain_cell(
+    client: Client,
+    geohash: String,
+    subscriptions: Subscriptions,
+    connect_wait: Duration,
+    every: Duration,
+) {
+    if !report_relays(client.clone(), geohash.clone(), ios_relays_for(&geohash), connect_wait).await {
         return;
     }
     loop {
         refresh_relays(&client, &geohash, &subscriptions).await;
-        tokio::time::sleep(MAINTAIN_EVERY).await;
+        tokio::time::sleep(every).await;
         if !record_states(&client).await {
             return;
         }
@@ -430,11 +546,11 @@ pub(crate) async fn wait_for_any(client: &Client, timeout: Duration) -> bool {
     }
 }
 
-/// Log how the relays of `label` fared once the connect window has passed,
-/// then drop the benched ones not in `keep`. False if the client was closed
-/// meanwhile.
-pub(crate) async fn report_relays(client: Client, label: String, keep: Vec<String>) -> bool {
-    tokio::time::sleep(CONNECT_TIMEOUT).await;
+/// Log how the relays of `label` fared once the connect window `wait`
+/// ([`CONNECT_TIMEOUT`]) has passed, then drop the benched ones not in
+/// `keep`. False if the client was closed meanwhile.
+pub(crate) async fn report_relays(client: Client, label: String, keep: Vec<String>, wait: Duration) -> bool {
+    tokio::time::sleep(wait).await;
     let relays = client.relays().await;
     // Terminated means we closed the client meanwhile (a sampler replaced,
     // a cell left): not the relay's fault.
@@ -457,6 +573,23 @@ pub(crate) async fn report_relays(client: Client, label: String, keep: Vec<Strin
     tracing::info!(cell = %label, connected, total = relays.len(), "geo: relays connected");
     drop_benched(&client, &keep).await;
     true
+}
+
+/// Relays that have sent end-of-stored-events on this connection. Anything
+/// a relay sends before that is history; a relay added later replays its
+/// own history first. One cell's connection holds only that cell's
+/// subscriptions, so any EOSE from a relay marks it.
+#[derive(Default)]
+struct StoredDone(std::collections::HashSet<String>);
+
+impl StoredDone {
+    fn done(&mut self, relay: &RelayUrl) {
+        self.0.insert(relay.to_string());
+    }
+
+    fn is_history(&self, relay: &RelayUrl) -> bool {
+        !self.0.contains(&relay.to_string())
+    }
 }
 
 pub(crate) fn parse_geo(event: &Event, expected: &str) -> Option<GeoMessage> {
@@ -495,6 +628,7 @@ pub(crate) fn parse_geo(event: &Event, expected: &str) -> Option<GeoMessage> {
         presence,
         teleported,
         sample: false,
+        history: false,
     })
 }
 
@@ -573,6 +707,32 @@ mod tests {
         let seed = [3u8; 32];
         assert_eq!(derive_geo_keys(&seed, "9q8yy").public_key(), derive_geo_keys(&seed, "9q8yy").public_key());
         assert_ne!(derive_geo_keys(&seed, "9q8yy").public_key(), derive_geo_keys(&seed, "9q8yz").public_key());
+    }
+
+    #[test]
+    fn a_carried_message_shows_once_and_only_in_its_cell() {
+        let keys = Keys::generate();
+        let event = post_event(&keys, "9q8yy", "carried", "bob", false).unwrap();
+        let seen = Seen::default();
+        assert!(first_offer(&seen, &event, "9q8yz").is_none(), "another cell");
+        assert_eq!(first_offer(&seen, &event, "9q8yy").unwrap().content, "carried");
+        assert!(first_offer(&seen, &event, "9q8yy").is_none(), "the relay copy or a second carrier");
+    }
+
+    #[test]
+    fn a_cell_remembers_only_its_latest_event_ids() {
+        let seen = Seen::default();
+        let id = |n: usize| {
+            let mut bytes = [0u8; 32];
+            bytes[24..].copy_from_slice(&(n as u64).to_be_bytes());
+            EventId::from_byte_array(bytes)
+        };
+        for n in 0..=SEEN_CAP {
+            assert!(mark_seen(&seen, &id(n)));
+        }
+        assert!(!mark_seen(&seen, &id(SEEN_CAP)), "a recent id is still a repeat");
+        assert!(mark_seen(&seen, &id(0)), "the oldest was forgotten");
+        assert_eq!(seen.lock().unwrap().len(), SEEN_CAP);
     }
 
     #[test]
@@ -671,3 +831,27 @@ mod tests {
         println!("heartbeat crossed the relays in {:?}", started.elapsed());
     }
 }
+
+#[cfg(test)]
+#[path = "geo_bounds_tests.rs"]
+mod bounds_tests;
+
+#[cfg(test)]
+mod stored_tests {
+    use super::*;
+
+    #[test]
+    fn each_relay_is_history_until_its_own_end_of_stored_events() {
+        let a = RelayUrl::parse("wss://a.example").unwrap();
+        let b = RelayUrl::parse("wss://b.example").unwrap();
+        let mut stored = StoredDone::default();
+        assert!(stored.is_history(&a) && stored.is_history(&b));
+        stored.done(&a);
+        assert!(!stored.is_history(&a), "live after its EOSE");
+        assert!(stored.is_history(&b), "a relay added later replays its own history first");
+    }
+}
+
+#[cfg(test)]
+#[path = "geo_live_tests.rs"]
+mod live_tests;

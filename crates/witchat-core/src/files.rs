@@ -17,6 +17,9 @@ use witchat_protocol::{
 const MAX_LIVE_BURSTS: usize = 8;
 /// iOS `pttPublicFrameMaxAgeSeconds`: stale live audio is worthless.
 const PUBLIC_VOICE_MAX_AGE_MS: u64 = 30_000;
+/// iOS `syncMaxMessageAgeSeconds`: an older broadcast file is refused, as
+/// sync serves files only within this window (upstream #2440).
+const BROADCAST_FILE_MAX_AGE_MS: u64 = 900_000;
 
 #[derive(Debug, Clone)]
 pub struct IncomingFile {
@@ -98,20 +101,56 @@ impl MeshRouter {
         Ok(PrivateFileSend { packet, encrypted: false, message_id: None })
     }
 
+    /// iOS `BLEFileTransferHandler.handle`: sync never serves a directed
+    /// file, so one carrying the RSR flag is forged; a broadcast file older
+    /// than 15 min is stale. Both are refused before the signature check
+    /// and not relayed. An all-`0xFF` recipient is a broadcast.
     pub(crate) fn handle_file(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
+        let broadcast = crate::gossip::Gossip::broadcast(packet);
+        if !broadcast && packet.is_rsr {
+            tracing::warn!(sender = %sender.hex, "file: directed file replayed by sync; dropped, not relayed");
+            self.drop_packet("directed file replayed");
+            return;
+        }
+        if broadcast && now_millis().saturating_sub(packet.timestamp) > BROADCAST_FILE_MAX_AGE_MS {
+            tracing::debug!(sender = %sender.hex, "file: stale broadcast file; dropped, not relayed");
+            self.drop_packet("broadcast file stale");
+            return;
+        }
         let signed = self.peers.get(sender).is_some_and(|p| verify_packet_with(packet, &p.signing_public_key));
         if !signed {
             tracing::warn!(sender = %sender.hex, bytes = packet.payload.len(), "file: unsigned or unknown sender; dropped, not relayed");
             return;
         }
         out.relay = self.maybe_relay(packet);
-        let private = packet.recipient_id.is_some();
+        let private = !broadcast;
         if private && !self.is_for_us(packet) {
             return;
         }
         if let Some(file) = self.accept_file(sender, &packet.payload, private, None, packet.timestamp) {
             out.events.push(MeshEvent::FileReceived(file));
         }
+    }
+
+    /// One live burst packet to a DM peer (iOS `sendVoiceFrame`). Live audio
+    /// is useful now or never: with no mesh-reachable peer or no established
+    /// session the packet is refused, never queued behind a handshake.
+    pub fn build_voice_frame(&mut self, peer: &PeerId, burst: &[u8]) -> Option<Packet> {
+        if burst.is_empty() || !self.peers.is_reachable(peer) || !self.sessions.is_ready(peer) {
+            return None;
+        }
+        self.encrypt_typed(peer, NoisePayloadType::VoiceFrame, burst).ok()
+    }
+
+    /// One live burst packet to everyone in range (iOS
+    /// `sendVoiceFrameBroadcast`): signed so receivers can check the talker.
+    pub fn build_public_voice_frame(&self, burst: &[u8]) -> Option<Packet> {
+        if burst.is_empty() {
+            return None;
+        }
+        let mut packet = Packet::new(MessageType::VoiceFrame as u8, self.identity.sender_id(), burst.to_vec());
+        packet.ttl = DEFAULT_TTL;
+        sign_packet(&mut packet, self.identity.signing_key()).then_some(packet)
     }
 
     /// Live push-to-talk inside the session (DM).

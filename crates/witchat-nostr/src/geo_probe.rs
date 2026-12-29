@@ -135,3 +135,7 @@ async fn send_heartbeat(
     };
     (result, Some(client))
 }
+
+#[cfg(test)]
+#[path = "geo_probe_tests.rs"]
+mod tests;

@@ -1,20 +1,30 @@
-//! Gossip sync (iOS `GossipSyncManager`) for announces, `#mesh` and prekey
-//! bundles. We keep the latest announce per peer, recent public messages
-//! and the latest verified bundle per owner; a REQUEST_SYNC carries a GCS
+//! Gossip sync (iOS `GossipSyncManager`) for announces, `#mesh`, group
+//! messages and prekey bundles. We keep the latest announce per peer, recent
+//! public and group messages and the latest verified bundle per owner; a REQUEST_SYNC carries a GCS
 //! filter of what we hold so a phone sends only what we lack, and we answer
 //! a phone's filter the same way. Requests are one hop (TTL 0), so only
 //! direct neighbors are asked. Bundles have their own, slower round, and
 //! broadcast fragments a 30 s round plus targeted asks for stalled streams.
 
+use crate::gossip_ring::PacketRing;
+use crate::public_message::PUBLIC_MESSAGE_MAX_AGE_MS;
 use crate::router::{Ingest, MeshRouter};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
+use witchat_crypto::{sign_packet, verify_packet_with};
 use witchat_protocol::gcs::{self, Membership};
 use witchat_protocol::request_sync::{sync_bit, PUBLIC_MESSAGES};
 use witchat_protocol::{MessageType, Packet, PeerId, PrekeyBundle, RequestSync};
 
-const MESSAGE_CAP: usize = 256;
-/// iOS `maxMessageAgeSeconds` / `publicMessageMaxAgeSeconds`.
+/// iOS `syncSeenCapacity`.
+const MESSAGE_CAP: usize = 1000;
+/// iOS `messageByteBudget`. One packet larger than this is refused, so it
+/// cannot evict the rest of the store trying to fit.
+const MESSAGE_BYTE_BUDGET: usize = 8 * 1024 * 1024;
+/// iOS `groupMessageCapacity` and `groupMessageByteBudget`.
+const GROUP_MESSAGE_CAP: usize = 200;
+const GROUP_MESSAGE_BYTE_BUDGET: usize = 4 * 1024 * 1024;
+/// iOS `syncMaxMessageAgeSeconds`: announces, fragments, and file transfers.
 const MAX_AGE_MS: u64 = 900_000;
 /// iOS `stalePeerTimeoutSeconds`: older announces are not offered.
 const ANNOUNCE_FRESH_MS: u64 = 60_000;
@@ -43,18 +53,22 @@ pub(crate) const FRAGMENT_LIFETIME: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub(crate) struct Gossip {
     announces: HashMap<String, Packet>,
-    /// Oldest first, with their sync ids.
-    messages: VecDeque<([u8; 16], Packet)>,
+    messages: PacketRing<MESSAGE_CAP, MESSAGE_BYTE_BUDGET>,
+    /// Sealed `0x25` broadcasts: opaque to us, carried like public chat so
+    /// members who were away backfill them (iOS `groupMessages`).
+    group_messages: PacketRing<GROUP_MESSAGE_CAP, GROUP_MESSAGE_BYTE_BUDGET>,
+    /// Public messages changed since the archive was last taken.
+    messages_dirty: bool,
     /// Keyed by the owner's Noise key, not the packet sender, so one bundle
     /// resent under many sender ids takes one slot.
     bundles: HashMap<[u8; 32], Packet>,
-    /// Broadcast fragments, oldest first, so a neighbor that missed one
-    /// piece of a big public packet can complete it.
-    fragments: VecDeque<([u8; 16], Packet)>,
-    fragment_bytes: usize,
+    /// Broadcast fragments, so a neighbor that missed one piece of a big
+    /// public packet can complete it.
+    fragments: PacketRing<FRAGMENT_CAP, FRAGMENT_BYTES>,
     asked: HashMap<String, Instant>,
     asked_bundles: HashMap<String, Instant>,
     asked_fragments: HashMap<String, Instant>,
+    pub(crate) asked_boards: HashMap<String, Instant>,
     answered: HashMap<String, VecDeque<Instant>>,
 }
 
@@ -67,8 +81,10 @@ pub struct SyncStats {
     pub rate_limited: u64,
     pub held_announces: usize,
     pub held_messages: usize,
+    pub held_group_messages: usize,
     pub held_bundles: usize,
     pub held_fragments: usize,
+    pub held_boards: usize,
 }
 
 impl Gossip {
@@ -95,15 +111,13 @@ impl Gossip {
                     self.announces.insert(key, clean(packet));
                 }
             }
-            Some(MessageType::Message) if Self::fresh(packet, now_ms, MAX_AGE_MS) => {
-                let id = gcs::packet_id(packet);
-                if self.messages.iter().any(|(held, _)| *held == id) {
-                    return;
-                }
-                self.messages.push_back((id, clean(packet)));
-                while self.messages.len() > MESSAGE_CAP {
-                    self.messages.pop_front();
-                }
+            Some(MessageType::Message) if Self::fresh(packet, now_ms, PUBLIC_MESSAGE_MAX_AGE_MS) => {
+                self.messages_dirty |= self.messages.insert(clean(packet));
+            }
+            // iOS `isPacketFresh`: group messages share the whole-message
+            // window. Memory only (upstream #2320), so no archive write.
+            Some(MessageType::GroupMessage) if Self::fresh(packet, now_ms, PUBLIC_MESSAGE_MAX_AGE_MS) => {
+                self.group_messages.insert(clean(packet));
             }
             Some(MessageType::PrekeyBundle) if Self::fresh(packet, now_ms, BUNDLE_MAX_AGE_MS) => {
                 let Some(bundle) = PrekeyBundle::decode(&packet.payload) else { return };
@@ -116,23 +130,72 @@ impl Gossip {
                     }
                 }
             }
-            Some(MessageType::Fragment) if Self::fresh(packet, now_ms, MAX_AGE_MS) => {
-                if packet.payload.len() > FRAGMENT_BYTES {
-                    return;
-                }
-                let id = gcs::packet_id(packet);
-                if self.fragments.iter().any(|(held, _)| *held == id) {
-                    return;
-                }
-                self.fragment_bytes += packet.payload.len();
-                self.fragments.push_back((id, clean(packet)));
-                while self.fragments.len() > FRAGMENT_CAP || self.fragment_bytes > FRAGMENT_BYTES {
-                    let Some((_, old)) = self.fragments.pop_front() else { break };
-                    self.fragment_bytes -= old.payload.len();
-                }
+            // iOS (upstream #2440): only a piece of a type sync serves, read
+            // from the fragment header, so we never offer one a phone drops.
+            Some(MessageType::Fragment)
+                if Self::fresh(packet, now_ms, MAX_AGE_MS) && crate::sync_asks::carries_served_type(packet) =>
+            {
+                self.fragments.insert(clean(packet));
             }
             _ => {}
         }
+    }
+
+    /// Put a saved archive back. Newest packets are kept first, within the
+    /// public caps (iOS `restoreArchivedMessages`). Anything that is not a
+    /// fresh public message is left out, group messages included, which an
+    /// older build archived (upstream #2320); the caller rewrites the file
+    /// when this returns true, so they leave the disk at once.
+    pub(crate) fn restore_public(&mut self, packets: Vec<Packet>, now_ms: u64) -> bool {
+        let incoming = packets.len();
+        let mut kept = Vec::new();
+        let (mut count, mut bytes) = (0usize, 0usize);
+        for packet in packets.into_iter().rev() {
+            if MessageType::from_u8(packet.type_id) != Some(MessageType::Message)
+                || !Self::fresh(&packet, now_ms, PUBLIC_MESSAGE_MAX_AGE_MS)
+            {
+                continue;
+            }
+            let n = packet.retained_payload_bytes();
+            if count >= MESSAGE_CAP || bytes + n > MESSAGE_BYTE_BUDGET {
+                continue;
+            }
+            count += 1;
+            bytes += n;
+            kept.push(packet);
+        }
+        let kept_n = kept.len();
+        for packet in kept.into_iter().rev() {
+            self.seen(&packet, now_ms);
+        }
+        let dropped = kept_n != incoming;
+        self.messages_dirty = dropped;
+        dropped
+    }
+
+    /// Encoded public messages, oldest first, once something has changed.
+    /// Group messages stay in memory (upstream #2320): their envelopes name
+    /// the group, and pins and check-ins inside carry exact coordinates.
+    pub(crate) fn take_public_archive(&mut self) -> Option<Vec<Vec<u8>>> {
+        if !self.messages_dirty {
+            return None;
+        }
+        self.messages_dirty = false;
+        let mut held: Vec<&Packet> = self.messages.packets().collect();
+        held.sort_by_key(|p| p.timestamp);
+        Some(held.into_iter().filter_map(|packet| packet.encode(false)).collect())
+    }
+
+    pub(crate) fn mark_public_dirty(&mut self) {
+        self.messages_dirty = true;
+    }
+
+    /// Drop the carried public messages these senders signed (iOS
+    /// `removePublicMessages(from:)`). True when any went.
+    pub(crate) fn remove_public_from(&mut self, senders: &HashSet<[u8; 8]>) -> bool {
+        let gone = self.messages.retain(|p| !senders.contains(&p.sender_id));
+        self.messages_dirty |= gone;
+        gone
     }
 
     pub(crate) fn forget_peer(&mut self, sender: &[u8; 8]) {
@@ -141,10 +204,11 @@ impl Gossip {
 
     fn prune(&mut self, now_ms: u64) {
         self.announces.retain(|_, p| Gossip::fresh(p, now_ms, MAX_AGE_MS));
-        self.messages.retain(|(_, p)| Gossip::fresh(p, now_ms, MAX_AGE_MS));
+        let whole = |p: &Packet| Gossip::fresh(p, now_ms, PUBLIC_MESSAGE_MAX_AGE_MS);
+        self.messages_dirty |= self.messages.retain(whole);
+        self.group_messages.retain(whole);
         self.bundles.retain(|_, p| Gossip::fresh(p, now_ms, BUNDLE_MAX_AGE_MS));
-        self.fragments.retain(|(_, p)| Gossip::fresh(p, now_ms, MAX_AGE_MS));
-        self.fragment_bytes = self.fragments.iter().map(|(_, p)| p.payload.len()).sum();
+        self.fragments.retain(|p| Gossip::fresh(p, now_ms, MAX_AGE_MS));
     }
 
     /// Newest first, as the filter trims from the tail.
@@ -153,7 +217,8 @@ impl Gossip {
             .announces
             .values()
             .filter(|p| Gossip::fresh(p, now_ms, ANNOUNCE_FRESH_MS))
-            .chain(self.messages.iter().map(|(_, p)| p))
+            .chain(self.messages.packets())
+            .chain(self.group_messages.packets())
             .collect();
         all.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
         all
@@ -161,7 +226,7 @@ impl Gossip {
 
     pub(crate) fn ask(&mut self, now_ms: u64) -> RequestSync {
         self.prune(now_ms);
-        request(&self.candidates(now_ms), PUBLIC_MESSAGES, true)
+        request(&self.candidates(now_ms), core_types(), true)
     }
 
     /// The prekey-bundle round: what we hold, no time cursor.
@@ -175,7 +240,7 @@ impl Gossip {
     /// The fragment round; `ids` narrows it to stalled streams.
     pub(crate) fn ask_fragments(&mut self, now_ms: u64, ids: Option<Vec<[u8; 8]>>) -> RequestSync {
         self.prune(now_ms);
-        let mut held: Vec<&Packet> = self.fragments.iter().map(|(_, p)| p).collect();
+        let mut held: Vec<&Packet> = self.fragments.packets().collect();
         held.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
         RequestSync { fragment_ids: ids, ..request(&held, fragment_types(), true) }
     }
@@ -206,13 +271,13 @@ impl Gossip {
                     .cloned(),
             );
         }
+        let unseen =
+            |(id, p): &&([u8; 16], Packet)| req.since.is_none_or(|s| p.timestamp >= s) && !have.might_contain(id);
         if req.wants(MessageType::Message) {
-            out.extend(
-                self.messages
-                    .iter()
-                    .filter(|(id, p)| req.since.is_none_or(|s| p.timestamp >= s) && !have.might_contain(id))
-                    .map(|(_, p)| p.clone()),
-            );
+            out.extend(self.messages.iter().filter(unseen).map(|(_, p)| p.clone()));
+        }
+        if req.wants(MessageType::GroupMessage) {
+            out.extend(self.group_messages.iter().filter(unseen).map(|(_, p)| p.clone()));
         }
         if req.wants(MessageType::PrekeyBundle) {
             out.extend(self.bundles.values().filter(|p| !have.might_contain(&gcs::packet_id(p))).cloned());
@@ -246,12 +311,36 @@ fn request(newest_first: &[&Packet], types: u64, cursor: bool) -> RequestSync {
     RequestSync { p: filter.p, m: filter.m, data: filter.data, types: Some(types), since, fragment_ids: None }
 }
 
+/// The board round (iOS: own schedule and capacity): every live post and
+/// tombstone we hold, no time cursor.
+pub(crate) fn ask_boards(mut held: Vec<&Packet>) -> RequestSync {
+    held.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
+    held.truncate(crate::board::BOARD_SYNC_CAP);
+    request(&held, sync_bit(MessageType::BoardPost).map_or(0, |bit| 1 << bit), false)
+}
+
+/// iOS: group messages ride the public-message round; a client that does
+/// not know bit 10 ignores it and answers with what it knows.
+pub(crate) fn core_types() -> u64 {
+    PUBLIC_MESSAGES | sync_bit(MessageType::GroupMessage).map_or(0, |bit| 1 << bit)
+}
+
 fn bundle_types() -> u64 {
     sync_bit(MessageType::PrekeyBundle).map_or(0, |bit| 1 << bit)
 }
 
 fn fragment_types() -> u64 {
     sync_bit(MessageType::Fragment).map_or(0, |bit| 1 << bit)
+}
+
+/// True, and `peer` stamped as asked at `now`, when it was last asked at
+/// least `every` ago (or never): one ask per round per neighbor.
+pub(crate) fn due(asked: &mut HashMap<String, Instant>, peer: &str, now: Instant, every: Duration) -> bool {
+    if asked.get(peer).is_some_and(|last| now.duration_since(*last) < every) {
+        return false;
+    }
+    asked.insert(peer.to_string(), now);
+    true
 }
 
 /// As stored: no relay state.
@@ -261,130 +350,13 @@ fn clean(packet: &Packet) -> Packet {
     p
 }
 
-impl MeshRouter {
-    /// Keep a public message or our own announce for gossip sync.
-    pub fn remember_public(&mut self, packet: &Packet) {
-        self.gossip.seen(packet, witchat_protocol::packet::now_millis());
-    }
-
-    pub fn build_request_sync(&mut self, peer: &PeerId) -> Option<Packet> {
-        let ask = self.gossip.ask(witchat_protocol::packet::now_millis());
-        self.sync_packet(peer, ask)
-    }
-
-    fn sync_packet(&mut self, peer: &PeerId, ask: RequestSync) -> Option<Packet> {
-        let dest = peer.routing_bytes()?;
-        let mut packet =
-            Packet::new(MessageType::RequestSync as u8, self.identity.sender_id(), ask.encode()).with_recipient(dest);
-        packet.ttl = 0;
-        self.stats.sync.asked += 1;
-        tracing::debug!(
-            peer = %peer.hex,
-            types = ?ask.types,
-            filter_bytes = ask.data.len(),
-            since = ?ask.since,
-            "sync: asking"
-        );
-        Some(packet)
-    }
-
-    pub(crate) fn maybe_request_prekey_sync(&mut self, peer: &PeerId) -> Option<Packet> {
-        let now = Instant::now();
-        if self.gossip.asked_bundles.get(&peer.hex).is_some_and(|last| now.duration_since(*last) < ASK_BUNDLES_EVERY) {
-            return None;
-        }
-        self.gossip.asked_bundles.insert(peer.hex.clone(), now);
-        let ask = self.gossip.ask_bundles(witchat_protocol::packet::now_millis());
-        self.sync_packet(peer, ask)
-    }
-
-    pub(crate) fn maybe_request_fragment_sync(&mut self, peer: &PeerId) -> Option<Packet> {
-        let now = Instant::now();
-        if self
-            .gossip
-            .asked_fragments
-            .get(&peer.hex)
-            .is_some_and(|last| now.duration_since(*last) < ASK_FRAGMENTS_EVERY)
-        {
-            return None;
-        }
-        self.gossip.asked_fragments.insert(peer.hex.clone(), now);
-        let ask = self.gossip.ask_fragments(witchat_protocol::packet::now_millis(), None);
-        self.sync_packet(peer, ask)
-    }
-
-    /// Asks every direct neighbor for the pieces of public packets whose
-    /// reassembly stalled. Call every few seconds.
-    pub fn resync_fragments(&mut self) -> Vec<Packet> {
-        let now = Instant::now();
-        self.assembler.gc(FRAGMENT_LIFETIME);
-        let stalled = self.assembler.stalled_broadcast(FRAGMENT_STALL, FRAGMENT_RETRY, now);
-        if stalled.is_empty() {
-            return Vec::new();
-        }
-        let neighbors: Vec<PeerId> =
-            self.diag.neighbors(now).iter().filter_map(|id| PeerId::from_routing_bytes(id)).collect();
-        tracing::debug!(streams = stalled.len(), neighbors = neighbors.len(), "sync: asking for stalled fragments");
-        let now_ms = witchat_protocol::packet::now_millis();
-        neighbors
-            .iter()
-            .filter_map(|peer| {
-                let ask = self.gossip.ask_fragments(now_ms, Some(stalled.clone()));
-                self.sync_packet(peer, ask)
-            })
-            .collect()
-    }
-
-    pub(crate) fn maybe_request_sync(&mut self, peer: &PeerId) -> Option<Packet> {
-        let now = Instant::now();
-        if self.gossip.asked.get(&peer.hex).is_some_and(|last| now.duration_since(*last) < ASK_EVERY) {
-            return None;
-        }
-        self.gossip.asked.insert(peer.hex.clone(), now);
-        self.build_request_sync(peer)
-    }
-
-    pub(crate) fn handle_request_sync(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
-        if packet.recipient_id.is_some() && !self.is_for_us(packet) {
-            return;
-        }
-        let Some(req) = RequestSync::decode(&packet.payload) else {
-            self.drop_packet("sync request undecodable");
-            return;
-        };
-        if !self.gossip.may_answer(&sender.hex, Instant::now()) {
-            self.stats.sync.rate_limited += 1;
-            tracing::debug!(peer = %sender.hex, "sync: request rate-limited");
-            return;
-        }
-        let reply = self.gossip.answer(&req, witchat_protocol::packet::now_millis());
-        self.stats.sync.answered += 1;
-        self.stats.sync.sent += reply.len() as u64;
-        tracing::debug!(
-            peer = %sender.hex,
-            types = ?req.types,
-            filter_bytes = req.data.len(),
-            since = ?req.since,
-            sending = reply.len(),
-            "sync: answering"
-        );
-        out.outbox.extend(reply);
-        if let Some(ask) = self.maybe_request_sync(sender) {
-            out.outbox.push(ask);
-        }
-    }
-
-    pub fn sync_stats(&self) -> SyncStats {
-        SyncStats {
-            held_announces: self.gossip.announces.len(),
-            held_messages: self.gossip.messages.len(),
-            held_bundles: self.gossip.bundles.len(),
-            held_fragments: self.gossip.fragments.len(),
-            ..self.stats.sync
-        }
-    }
-}
+#[path = "gossip_sync.rs"]
+mod sync;
 
 #[cfg(test)]
 #[path = "gossip_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "gossip_bounds_tests.rs"]
+mod bounds_tests;

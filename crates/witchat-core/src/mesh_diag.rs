@@ -339,6 +339,10 @@ impl MeshRouter {
 }
 
 #[cfg(test)]
+#[path = "mesh_diag_bounds_tests.rs"]
+mod bounds_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

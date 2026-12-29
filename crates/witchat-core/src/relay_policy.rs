@@ -45,9 +45,25 @@ fn class(packet: &Packet) -> Option<Class> {
         _ if directed && packet.payload.len() > DEFAULT_FRAGMENT_SIZE => Class::Directed,
         Some(MessageType::VoiceFrame) => Class::Media,
         _ if packet.payload.len() > DEFAULT_FRAGMENT_SIZE => Class::Media,
+        // Urgent notices get announce headroom so alerts travel the extra hop.
         Some(MessageType::Announce) => Class::Broadcast { announce: true },
+        Some(MessageType::BoardPost) if witchat_protocol::board::urgent_flag(&packet.payload) => {
+            Class::Broadcast { announce: true }
+        }
         _ => Class::Broadcast { announce: false },
     })
+}
+
+/// Whether a copy from another neighbor may cancel our pending relay of
+/// `packet` (iOS broadcast duplicate suppression). Never for fragments,
+/// directed packets, or live types gossip sync does not store (voice frames,
+/// Nostr carriers): a leaf behind this node has no other way to get them.
+pub fn cancels_on_duplicate(packet: &Packet) -> bool {
+    let broadcast = packet.recipient_id.is_none_or(|r| r == [0xff; 8]);
+    let live = [MessageType::Fragment, MessageType::VoiceFrame, MessageType::NostrCarrier]
+        .iter()
+        .any(|t| *t as u8 == packet.type_id);
+    broadcast && !live
 }
 
 /// The TTL a relayed copy of `packet` carries, or None to not relay it.
@@ -93,6 +109,31 @@ mod tests {
         p.ttl = ttl;
         p.recipient_id = to;
         p
+    }
+
+    #[test]
+    fn only_stored_broadcasts_cancel_on_a_duplicate() {
+        assert!(cancels_on_duplicate(&packet(MessageType::Message, 7, None, 20)));
+        assert!(cancels_on_duplicate(&packet(MessageType::BoardPost, 7, Some([0xff; 8]), 20)));
+        for live in [MessageType::Fragment, MessageType::VoiceFrame, MessageType::NostrCarrier] {
+            assert!(!cancels_on_duplicate(&packet(live, 7, None, 20)), "{live:?}");
+        }
+        assert!(!cancels_on_duplicate(&packet(MessageType::NoiseEncrypted, 7, Some([2; 8]), 20)), "directed");
+    }
+
+    #[test]
+    fn directed_and_oversized_packets_are_classed_by_size_and_address() {
+        let to = Some([2; 8]);
+        let big = DEFAULT_FRAGMENT_SIZE + 1;
+        // Dense (degree 6): a broadcast or media copy keeps 4 hops, a directed one 6.
+        assert_eq!(relay_ttl(&packet(MessageType::Message, 7, to, big), 6), Some(6), "big and directed");
+        assert_eq!(relay_ttl(&packet(MessageType::Message, 7, to, DEFAULT_FRAGMENT_SIZE), 6), Some(4));
+        assert_eq!(relay_ttl(&packet(MessageType::Message, 7, to, 10), 6), Some(4), "small and directed");
+        assert_eq!(relay_ttl(&packet(MessageType::NoiseEncrypted, 7, None, 10), 6), Some(4), "not addressed");
+        // Degree 3: media keeps 6 hops, a plain broadcast 5.
+        assert_eq!(relay_ttl(&packet(MessageType::VoiceFrame, 7, None, 10), 3), Some(6));
+        assert_eq!(relay_ttl(&packet(MessageType::Message, 7, None, DEFAULT_FRAGMENT_SIZE), 3), Some(5));
+        assert_eq!(relay_ttl(&packet(MessageType::Message, 7, None, big), 3), Some(6));
     }
 
     #[test]

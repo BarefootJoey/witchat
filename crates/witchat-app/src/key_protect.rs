@@ -2,8 +2,9 @@
 //!
 //! Windows: DPAPI (`CryptProtectData`, current-user scope). Linux: a wrap
 //! key in the session Secret Service, then ChaCha20-Poly1305. If no keyring
-//! answers, callers store plaintext with owner-only permissions and say so
-//! (`Protection::OwnerOnlyFile`).
+//! answers, an optional passphrase guards a data key the same way
+//! ([`crate::passphrase_gate`]); without one, callers store plaintext with
+//! owner-only permissions and say so (`Protection::OwnerOnlyFile`).
 
 use anyhow::Result;
 use std::sync::OnceLock;
@@ -12,6 +13,8 @@ use std::sync::OnceLock;
 pub enum Protection {
     Dpapi,
     SecretService,
+    /// Linux with no keyring: a data key sealed by the user's passphrase.
+    Passphrase,
     OwnerOnlyFile,
 }
 
@@ -23,6 +26,8 @@ impl Protection {
                 Self::Dpapi
             } else if linux_keyring_available() {
                 Self::SecretService
+            } else if passphrase_configured() {
+                Self::Passphrase
             } else {
                 Self::OwnerOnlyFile
             }
@@ -33,6 +38,7 @@ impl Protection {
         match self {
             Self::Dpapi => "dpapi",
             Self::SecretService => "libsecret",
+            Self::Passphrase => "passphrase",
             Self::OwnerOnlyFile => "file",
         }
     }
@@ -41,13 +47,14 @@ impl Protection {
         match self {
             Self::Dpapi => "keys encrypted with Windows DPAPI (this user)",
             Self::SecretService => "keys encrypted with the session keyring (Secret Service)",
+            Self::Passphrase => "keys encrypted with your passphrase (no session keyring)",
             Self::OwnerOnlyFile => "keys stored unencrypted (owner-only file); session keyring unavailable",
         }
     }
 
     /// Identity and the 24 h outbox may sit on disk only when this is true.
     pub fn persists_sealed(self) -> bool {
-        matches!(self, Self::Dpapi | Self::SecretService)
+        matches!(self, Self::Dpapi | Self::SecretService | Self::Passphrase)
     }
 }
 
@@ -57,6 +64,8 @@ pub fn protect(plain: &[u8]) -> Result<Vec<u8>> {
         Protection::Dpapi => dpapi::protect(plain),
         #[cfg(target_os = "linux")]
         Protection::SecretService => linux::protect(plain),
+        #[cfg(target_os = "linux")]
+        Protection::Passphrase => crate::key_passphrase::seal(&*passphrase_key()?, plain),
         _ => anyhow::bail!("no OS keystore on this platform"),
     }
 }
@@ -74,17 +83,43 @@ pub fn unprotect_with(kind: Protection, blob: &[u8]) -> Result<Vec<u8>> {
         Protection::Dpapi => dpapi::unprotect(blob),
         #[cfg(target_os = "linux")]
         Protection::SecretService => linux::unprotect(blob),
+        #[cfg(target_os = "linux")]
+        Protection::Passphrase => crate::key_passphrase::open(&*passphrase_key()?, blob),
         _ => anyhow::bail!("cannot open {}-protected data on this OS", kind.tag()),
     }
 }
 
-/// Panic wipe: drop the Linux wrap key so leftover sealed files cannot reopen.
+/// Panic wipe: drop the Linux wrap key so leftover sealed files cannot
+/// reopen. Under a passphrase, a new data key replaces the old one.
 pub fn forget_wrap_key() {
     #[cfg(target_os = "linux")]
-    linux::forget();
+    if Protection::current() == Protection::Passphrase {
+        if let Err(err) = crate::passphrase_gate::rekey() {
+            tracing::error!(%err, "panic wipe: could not replace the passphrase data key");
+        }
+    } else {
+        linux::forget();
+    }
 }
 
-fn linux_keyring_available() -> bool {
+#[cfg(target_os = "linux")]
+fn passphrase_key() -> Result<zeroize::Zeroizing<[u8; crate::key_passphrase::KEY_LEN]>> {
+    crate::passphrase_gate::data_key()
+        .ok_or_else(|| anyhow::anyhow!("the keys are locked: start witchat with its passphrase"))
+}
+
+fn passphrase_configured() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::passphrase_gate::configured()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+pub(crate) fn linux_keyring_available() -> bool {
     #[cfg(target_os = "linux")]
     {
         linux::available()
@@ -97,16 +132,13 @@ fn linux_keyring_available() -> bool {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use anyhow::{bail, Context, Result};
-    use chacha20poly1305::aead::{Aead, KeyInit};
-    use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+    use crate::key_passphrase::KEY_LEN;
+    use anyhow::{Context, Result};
     use rand::RngCore;
     use zeroize::Zeroizing;
 
     const SERVICE: &str = "witchat";
     const USER: &str = "wrap-v1";
-    const NONCE_LEN: usize = 12;
-    const KEY_LEN: usize = 32;
 
     pub fn available() -> bool {
         let Ok(entry) = keyring::Entry::new(SERVICE, USER) else {
@@ -120,28 +152,11 @@ mod linux {
     }
 
     pub fn protect(plain: &[u8]) -> Result<Vec<u8>> {
-        if plain.is_empty() {
-            bail!("nothing to protect");
-        }
-        let key = Zeroizing::new(wrap_key()?);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
-        let mut nonce = [0u8; NONCE_LEN];
-        rand::thread_rng().fill_bytes(&mut nonce);
-        let sealed = cipher.encrypt(Nonce::from_slice(&nonce), plain).map_err(|err| anyhow::anyhow!("seal: {err}"))?;
-        let mut out = Vec::with_capacity(NONCE_LEN + sealed.len());
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&sealed);
-        Ok(out)
+        crate::key_passphrase::seal(&Zeroizing::new(wrap_key()?), plain)
     }
 
     pub fn unprotect(sealed: &[u8]) -> Result<Vec<u8>> {
-        if sealed.len() <= NONCE_LEN {
-            bail!("empty or truncated sealed blob");
-        }
-        let key = Zeroizing::new(wrap_key()?);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
-        cipher
-            .decrypt(Nonce::from_slice(&sealed[..NONCE_LEN]), &sealed[NONCE_LEN..])
+        crate::key_passphrase::open(&Zeroizing::new(wrap_key()?), sealed)
             .map_err(|_| anyhow::anyhow!("keyring unprotect failed (locked keyring or other user?)"))
     }
 

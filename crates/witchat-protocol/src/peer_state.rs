@@ -90,4 +90,26 @@ mod tests {
         assert!(AuthenticatedPeerState::decode(&dup).is_none());
         assert!(AuthenticatedPeerState::decode(&[2, 1, 1, 0]).is_none());
     }
+
+    #[test]
+    fn an_empty_trailing_field_is_whole_and_a_lone_tag_is_not() {
+        let state = AuthenticatedPeerState { capabilities: PeerCapabilities { raw: 1 }, signing_public_key: [7; 32] };
+        let mut bytes = state.encode();
+        bytes.extend([0x99, 0x00]);
+        assert_eq!(AuthenticatedPeerState::decode(&bytes), Some(state));
+        bytes.push(0x99);
+        assert!(AuthenticatedPeerState::decode(&bytes).is_none());
+    }
+
+    #[test]
+    fn capabilities_appear_once_and_may_fill_eight_bytes() {
+        let wide =
+            AuthenticatedPeerState { capabilities: PeerCapabilities { raw: 1 << 63 }, signing_public_key: [7; 32] };
+        assert_eq!(wide.capabilities.encode().len(), 8);
+        assert_eq!(AuthenticatedPeerState::decode(&wide.encode()), Some(wide));
+
+        let caps = [TLV_CAPABILITIES, 1, 1];
+        let doubled = [&[VERSION][..], &caps, &caps, &[TLV_SIGNING_KEY, 32], &[7; 32]].concat();
+        assert!(AuthenticatedPeerState::decode(&doubled).is_none());
+    }
 }

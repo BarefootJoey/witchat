@@ -71,6 +71,7 @@ fn a_courier_carries_a_dm_to_its_offline_recipient() {
     assert_eq!(handshake.len(), 1, "carol opens a session to prove the link");
     let again = pump(&mut carol, &mut bob, handshake);
     assert!(carol.courier.store.is_empty(), "the secured handover retires the carried copy");
+    assert_eq!(carol.stats.courier_delivered, 1);
     assert!(dms(&again).is_empty(), "the second copy is a duplicate");
 }
 
@@ -147,7 +148,7 @@ fn unsigned_or_stolen_announces_earn_no_courier_trust() {
     let mut unsigned = alice.build_announce().unwrap();
     unsigned.signature = None;
     carol.ingest_packet(unsigned);
-    assert!(!carol.peers.get(&alice.local_peer_id()).unwrap().verified);
+    assert!(carol.peers.get(&alice.local_peer_id()).is_none(), "an unsigned announce is ignored");
 
     let mut relayed = alice.build_announce().unwrap();
     relayed.ttl -= 1;

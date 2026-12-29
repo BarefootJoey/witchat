@@ -2,10 +2,10 @@
 //! channel? Uses the GUI's own per-cell key and Tor setting, sends one
 //! heartbeat to each of the cell's relays, and prints whom each relay fans
 //! out while we listen.
+#![allow(clippy::print_stdout, clippy::print_stderr, reason = "command-line entry point: the terminal is its output")]
 
 use crate::identity_store;
-use crate::social::Social;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use witchat_nostr::geo_probe::{self, ProbeLine};
@@ -19,7 +19,7 @@ struct RelayTally {
     others: BTreeSet<String>,
 }
 
-pub fn run(cell: &str, listen: Duration) -> Result<()> {
+pub fn run(cell: &str, listen: Duration, transport: Transport) -> Result<()> {
     let cell = cell.trim().trim_start_matches('#').to_lowercase();
     if !is_valid_geohash(&cell) {
         bail!("{cell} is not a geohash");
@@ -28,11 +28,6 @@ pub fn run(cell: &str, listen: Duration) -> Result<()> {
     let identity = identity_store::load_or_create(None)?;
     let keys = derive_geo_keys(&derive_geo_seed(&identity.noise_secret_bytes()), &cell);
     let pubkey = keys.public_key().to_hex();
-    let social = match Social::default_path() {
-        Some(path) => Social::load(&path)?,
-        None => Social::default(),
-    };
-    let transport = Transport::from_setting(social.tor_proxy.as_deref()).map_err(|e| anyhow!(e))?;
     let rt = tokio::runtime::Runtime::new()?;
 
     println!("location lab for #{cell}");

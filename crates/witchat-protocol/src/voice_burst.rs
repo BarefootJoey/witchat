@@ -109,6 +109,75 @@ fn decode_frames(mut payload: &[u8]) -> Option<Vec<Vec<u8>>> {
     (!frames.is_empty()).then_some(frames)
 }
 
+/// iOS `pttMaxBurstContentBytes`: an encoded burst packet never exceeds this,
+/// so a DM's Noise ciphertext fits the 256-byte padding bucket and voice never
+/// enters the fragment path.
+pub const MAX_BURST_CONTENT: usize = 210;
+
+/// Groups encoded frames into data packets (iOS `VoiceBurstPacketizer`).
+/// seq 0 is START; data packets count up from 1.
+#[derive(Debug)]
+pub struct Packetizer {
+    burst_id: [u8; BURST_ID_LEN],
+    budget: usize,
+    pending: Vec<Vec<u8>>,
+    pending_size: usize,
+    next_seq: u16,
+    data_packets: u16,
+}
+
+impl Packetizer {
+    pub fn new(burst_id: [u8; BURST_ID_LEN]) -> Self {
+        Self { burst_id, budget: MAX_BURST_CONTENT, pending: Vec::new(), pending_size: 0, next_seq: 1, data_packets: 0 }
+    }
+
+    pub fn burst_id(&self) -> [u8; BURST_ID_LEN] {
+        self.burst_id
+    }
+
+    /// The seq the next packet (data, END or CANCELED) takes.
+    pub fn next_seq(&self) -> u16 {
+        self.next_seq
+    }
+
+    pub fn data_packets(&self) -> u16 {
+        self.data_packets
+    }
+
+    /// Adds one frame, returning any packet that filled. A frame too big for
+    /// any packet is dropped, as on iOS: the receiver fills the gap with silence.
+    pub fn add(&mut self, frame: Vec<u8>) -> Vec<Vec<u8>> {
+        let cost = 2 + frame.len();
+        if frame.is_empty() || HEADER_LEN + cost > self.budget {
+            return Vec::new();
+        }
+        let full = HEADER_LEN + self.pending_size + cost > self.budget || self.pending.len() >= MAX_FRAMES_PER_PACKET;
+        let out = if !self.pending.is_empty() && full { self.flush() } else { Vec::new() };
+        self.pending.push(frame);
+        self.pending_size += cost;
+        out
+    }
+
+    /// The buffered frames as one data packet, if any.
+    pub fn flush(&mut self) -> Vec<Vec<u8>> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let frames = std::mem::take(&mut self.pending);
+        self.pending_size = 0;
+        let packet = VoiceBurst { burst_id: self.burst_id, seq: self.next_seq, kind: BurstKind::Frames(frames) };
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.data_packets = self.data_packets.wrapping_add(1);
+        vec![packet.encode()]
+    }
+
+    /// START, END or CANCELED for this burst (START is always seq 0).
+    pub fn control(&self, kind: BurstKind) -> Vec<u8> {
+        let seq = if matches!(kind, BurstKind::Start { .. }) { 0 } else { self.next_seq };
+        VoiceBurst { burst_id: self.burst_id, seq, kind }.encode()
+    }
+}
+
 /// The burst a finalized note belongs to, from its `voice_<16 hex>.m4a` name.
 pub fn burst_of_note(file_name: &str) -> Option<String> {
     let hex = file_name.strip_prefix("voice_")?.strip_suffix(".m4a")?;
@@ -150,9 +219,82 @@ mod tests {
     }
 
     #[test]
+    fn packetizer_numbers_data_from_one_and_flushes_each_batch() {
+        let mut p = Packetizer::new([7; 8]);
+        assert_eq!(VoiceBurst::decode(&p.control(BurstKind::Start { codec: CODEC_AAC_LC_16K_MONO })).unwrap().seq, 0);
+        assert!(p.add(vec![1; 130]).is_empty(), "held until the next frame or a flush");
+        let first = p.add(vec![2; 130]);
+        assert_eq!(first.len(), 1, "two 130 B frames do not fit 210 B");
+        let decoded = VoiceBurst::decode(&first[0]).unwrap();
+        assert_eq!((decoded.seq, decoded.kind), (1, BurstKind::Frames(vec![vec![1; 130]])));
+        let second = p.flush();
+        assert_eq!(VoiceBurst::decode(&second[0]).unwrap().seq, 2);
+        assert!(p.flush().is_empty());
+        assert_eq!((p.data_packets(), p.next_seq()), (2, 3));
+        let end = VoiceBurst::decode(&p.control(BurstKind::End { total_data_packets: 2, duration_ms: 128 })).unwrap();
+        assert_eq!(end.seq, 3);
+    }
+
+    #[test]
+    fn packetizer_never_exceeds_the_budget() {
+        let mut p = Packetizer::new([7; 8]);
+        let largest = MAX_BURST_CONTENT - HEADER_LEN - 2;
+        assert!(p.add(vec![9; largest + 1]).is_empty() && p.flush().is_empty(), "oversized frame dropped");
+        p.add(vec![9; largest]);
+        assert_eq!(p.flush()[0].len(), MAX_BURST_CONTENT, "a frame that just fits is sent");
+        assert!(p.add(Vec::new()).is_empty() && p.flush().is_empty(), "empty frame dropped");
+        let mut packets = Vec::new();
+        for _ in 0..20 {
+            packets.extend(p.add(vec![5; 3]));
+        }
+        packets.extend(p.flush());
+        for packet in &packets {
+            assert!(packet.len() <= MAX_BURST_CONTENT);
+            let BurstKind::Frames(frames) = VoiceBurst::decode(packet).unwrap().kind else { panic!() };
+            assert!(frames.len() <= MAX_FRAMES_PER_PACKET);
+        }
+        assert_eq!(packets.len(), 3, "20 tiny frames in packets of 8");
+    }
+
+    #[test]
     fn notes_name_their_burst() {
         assert_eq!(burst_of_note("voice_ABABABABABABABAB.m4a").as_deref(), Some("abababababababab"));
         assert!(burst_of_note("voice_AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.m4a").is_none());
         assert!(burst_of_note("img_1.jpg").is_none());
+    }
+
+    #[test]
+    fn burst_id_and_hex_name_the_burst() {
+        let id = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+        assert_eq!(Packetizer::new(id).burst_id(), id);
+        assert_eq!(VoiceBurst { burst_id: id, seq: 0, kind: BurstKind::Canceled }.burst_hex(), "0123456789abcdef");
+    }
+
+    #[test]
+    fn a_frame_filling_the_whole_budget_alone_is_kept() {
+        // Header 11 + length 2 + 197 = 210, exactly MAX_BURST_CONTENT.
+        let mut p = Packetizer::new([1; 8]);
+        assert!(p.add(vec![7; 197]).is_empty());
+        let packet = p.flush();
+        assert_eq!(packet[0].len(), MAX_BURST_CONTENT);
+        assert!(p.add(vec![7; 198]).is_empty());
+        assert!(p.flush().is_empty(), "198 bytes never fit, so it was dropped");
+    }
+
+    #[test]
+    fn note_names_need_sixteen_hex_digits() {
+        assert_eq!(burst_of_note("voice_zzzzzzzzzzzzzzzz.m4a"), None, "right length, not hex");
+        assert_eq!(burst_of_note("voice_abcd.m4a"), None, "hex, wrong length");
+    }
+
+    #[test]
+    fn two_frames_exactly_filling_a_packet_share_it() {
+        // 11 + (2 + 97) + (2 + 98) = 210.
+        let mut p = Packetizer::new([1; 8]);
+        assert!(p.add(vec![1; 97]).is_empty());
+        assert!(p.add(vec![2; 98]).is_empty(), "no flush at exactly the budget");
+        let packet = p.flush();
+        assert_eq!(packet.len(), 1);
+        assert_eq!(packet[0].len(), MAX_BURST_CONTENT);
     }
 }

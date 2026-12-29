@@ -41,6 +41,7 @@ pub fn plan(packet: &Packet, links: &[LinkView<'_>], ingress: Option<&str>) -> P
         } else {
             collapse(&allowed)
         };
+        let chosen = with_shared_inbound(links, chosen);
         let noise = [MessageType::NoiseEncrypted as u8, MessageType::NoiseHandshake as u8].contains(&packet.type_id);
         return Plan { skip: others(links, &chosen), skip_single: Vec::new(), spool: chosen.is_empty() && noise };
     }
@@ -77,8 +78,18 @@ pub fn message_id(packet: &Packet) -> String {
     )
 }
 
+/// As iOS `shouldSubset`: live voice and Nostr carriers are never
+/// gossip-synced, so a subset would lose them for good behind a hub.
 fn subsets(type_id: u8) -> bool {
-    ![MessageType::Fragment as u8, MessageType::Announce as u8, MessageType::RequestSync as u8].contains(&type_id)
+    ![
+        MessageType::Fragment,
+        MessageType::Announce,
+        MessageType::RequestSync,
+        MessageType::VoiceFrame,
+        MessageType::NostrCarrier,
+    ]
+    .iter()
+    .any(|t| *t as u8 == type_id)
 }
 
 /// One link per bound peer: the newest outbound link (we write, and Windows
@@ -98,6 +109,20 @@ fn collapse<'a, 'b>(links: &[&'b LinkView<'a>]) -> Vec<&'b LinkView<'a>> {
             Some(peer) => !links.iter().any(|o| o.id != l.id && o.peer == Some(peer) && better(o, l)),
         })
         .collect()
+}
+
+/// Linux: phones that connected in share one BlueZ notify link. Their
+/// per-phone `in:` rows only say who wrote, so whatever is chosen for one
+/// of them goes out on the shared link. Windows has no shared link.
+const SHARED_INBOUND: &str = "in:bluez";
+
+fn with_shared_inbound<'a, 'b>(links: &'b [LinkView<'a>], mut chosen: Vec<&'b LinkView<'a>>) -> Vec<&'b LinkView<'a>> {
+    let per_phone = chosen.iter().any(|l| l.inbound() && l.id != SHARED_INBOUND);
+    let shared = links.iter().find(|l| l.id == SHARED_INBOUND);
+    if let Some(shared) = shared.filter(|s| per_phone && !chosen.iter().any(|c| c.id == s.id)) {
+        chosen.push(shared);
+    }
+    chosen
 }
 
 fn others(links: &[LinkView<'_>], chosen: &[&LinkView<'_>]) -> Vec<String> {
@@ -154,6 +179,13 @@ mod tests {
         assert!(announce.skip.is_empty(), "announces bind every link");
     }
 
+    #[test]
+    fn a_phone_only_linked_in_gets_one_copy_on_its_oldest_link() {
+        let t0 = Instant::now();
+        let links = [link("in:AA", Some("p1"), 5, t0), link("in:BB", Some("p1"), 20, t0)];
+        assert_eq!(plan_for(MessageType::Message, &links).skip, ["in:AA"]);
+    }
+
     fn plan_for(ty: MessageType, links: &[LinkView<'_>]) -> Plan {
         plan(&packet(ty, None), links, None)
     }
@@ -184,6 +216,26 @@ mod tests {
         assert_eq!(broadcast.skip, ["AA"], "the broadcast address is not a recipient");
     }
 
+    /// Pi lab 15 Dec 2026: an Android phone linked only by connecting in
+    /// never got the handshake reply, because its per-phone row has no sender.
+    #[test]
+    fn a_phone_that_connected_in_to_bluez_is_answered_on_the_shared_link() {
+        let t0 = Instant::now();
+        let linux = [link("CC", Some("p3"), 10, t0), link("in:5B", Some(P2_HEX), 5, t0), link("in:bluez", None, 6, t0)];
+        let plan = plan(&packet(MessageType::NoiseHandshake, Some(P2)), &linux, None);
+        assert_eq!(plan.skip, ["CC"], "the shared link carries the phone's row");
+        assert!(!plan.spool);
+
+        let both_ways =
+            [link("AA", Some(P2_HEX), 1, t0), link("in:5B", Some(P2_HEX), 5, t0), link("in:bluez", None, 6, t0)];
+        let plan = super::plan(&packet(MessageType::NoiseHandshake, Some(P2)), &both_ways, None);
+        assert_eq!(plan.skip, ["in:5B", "in:bluez"], "our own write link still wins, one copy");
+
+        let windows = [link("CC", Some("p3"), 10, t0), link("in:5B", Some(P2_HEX), 5, t0)];
+        let plan = super::plan(&packet(MessageType::NoiseHandshake, Some(P2)), &windows, None);
+        assert_eq!(plan.skip, ["CC"], "per-phone inbound links send on their own");
+    }
+
     #[test]
     fn nothing_to_send_on_spools_only_noise() {
         let none: [LinkView<'_>; 0] = [];
@@ -203,7 +255,8 @@ mod tests {
         assert!(first.skip.is_empty());
         assert_eq!(first.skip_single.len(), 1, "5 outbound keep 4; 2 inbound keep both");
         assert!(first.skip_single[0].starts_with('A'));
-        for ty in [MessageType::Fragment, MessageType::RequestSync, MessageType::Announce] {
+        let all = [MessageType::Fragment, MessageType::RequestSync, MessageType::Announce, MessageType::VoiceFrame];
+        for ty in all.into_iter().chain([MessageType::NostrCarrier]) {
             assert!(plan_for(ty, &links).skip_single.is_empty(), "{ty:?} goes everywhere");
         }
     }

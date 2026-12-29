@@ -3,8 +3,9 @@
 //! gossip sync, relay health, and switches for log detail and relaying.
 //! It also copies the redacted report for bug reports.
 
+use super::cards;
 use super::mesh_map::MeshMap;
-use super::panel::{note, setting, toggle};
+use super::panel::{note, setting};
 use super::view::BOLD;
 use super::{App, Message};
 use crate::diag::{human_bytes, human_duration, Snapshot};
@@ -111,15 +112,14 @@ impl App {
                  after a restart. headphones drop for a few seconds and reconnect.",
             ),
             note(
-                "the report leaves out message text, keys and nicknames and shortens ids, so it is safe to paste \
-                 into a public bug report. `witchat --diag` prints a shorter one without starting the app.",
+                "the report numbers peers and devices for this report only. messages, names, keys, relay addresses \
+                 and log lines stay out. review it before posting. `witchat --diag` prints a shorter report.",
             ),
         ];
-        let on_off = |on: bool| if on { "on" } else { "off" };
         items.push(setting(
             "verbose logging",
             "adds per-packet and per-device detail to the log files. leave it off unless you are chasing a problem.",
-            Some(toggle(on_off(crate::logging::verbose()), Message::Debug(DebugMsg::ToggleVerbose))),
+            Some(cards::switch(crate::logging::verbose(), Message::Debug(DebugMsg::ToggleVerbose))),
         ));
         if crate::logging::pinned() {
             items.push(note("RUST_LOG is set, so it decides the log detail and this switch has no effect."));
@@ -128,7 +128,7 @@ impl App {
         items.push(setting(
             "relay packets for others",
             "off stops this PC passing on other people's packets until you turn it back on or restart. for testing only.",
-            Some(toggle(on_off(relaying), Message::Debug(DebugMsg::ToggleRelaying))),
+            Some(cards::switch(relaying, Message::Debug(DebugMsg::ToggleRelaying))),
         ));
         items
     }
@@ -248,7 +248,7 @@ fn peers_section(s: &Snapshot) -> Vec<Element<'_, Message>> {
             if p.verified { "signed" } else { "UNSIGNED announce" },
             p.session,
             human_duration(p.seen),
-            if p.caps.is_empty() { "no capabilities".into() } else { p.caps.join(", ") },
+            if p.caps.raw == 0 { "no capabilities".into() } else { p.caps.names().join(", ") },
         );
         items.push(line(format!("{} {}", p.nick, &p.id[..p.id.len().min(8)]), detail, None));
     }
@@ -268,13 +268,14 @@ fn traffic_section(s: &Snapshot) -> Vec<Element<'_, Message>> {
         kv(
             "gossip sync",
             format!(
-                "asked {} · answered {} · resent {} · rate-limited {} · holding {} announces, {} messages, {} bundles, {} fragments",
+                "asked {} · answered {} · resent {} · rate-limited {} · holding {} announces, {} messages, {} group messages, {} bundles, {} fragments",
                 sync.asked,
                 sync.answered,
                 sync.sent,
                 sync.rate_limited,
                 sync.held_announces,
                 sync.held_messages,
+                sync.held_group_messages,
                 sync.held_bundles,
                 sync.held_fragments
             ),
@@ -305,28 +306,29 @@ fn relays_section(s: &Snapshot) -> Vec<Element<'_, Message>> {
 }
 
 fn heading(label: String) -> Element<'static, Message> {
-    container(text(label).size(11).font(BOLD).color(theme::GRAY))
+    container(text(label).size(11).font(BOLD).color(theme::p().gray))
         .padding(iced::Padding { top: 14.0, ..iced::Padding::ZERO })
         .into()
 }
 
 fn note_owned(body: String) -> Element<'static, Message> {
-    text(body).size(12).color(theme::GRAY).into()
+    text(body).size(12).color(theme::p().gray).into()
 }
 
 fn kv(label: &'static str, value: String) -> Element<'static, Message> {
     row![
-        container(text(label).size(12).color(theme::GRAY)).width(100),
-        text(value).size(12).color(theme::GREEN_SOFT).width(Length::Fill),
+        container(text(label).size(12).color(theme::p().gray)).width(100),
+        text(value).size(12).color(theme::p().green_soft).width(Length::Fill),
     ]
     .spacing(8)
     .into()
 }
 
 fn line(title: String, detail: String, control: Option<Element<'static, Message>>) -> Element<'static, Message> {
-    let words = column![text(title).size(13).color(theme::ORANGE), text(detail).size(12).color(theme::GREEN_SOFT)]
-        .spacing(1)
-        .width(Length::Fill);
+    let words =
+        column![text(title).size(13).color(theme::p().orange), text(detail).size(12).color(theme::p().green_soft)]
+            .spacing(1)
+            .width(Length::Fill);
     let mut line = row![words].spacing(12).align_y(Alignment::Center);
     line = match control {
         Some(control) => line.push(control),

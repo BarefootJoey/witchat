@@ -1,0 +1,38 @@
+name: Change proposal
+description: Propose a change before writing code. Witchat follows the official apps, so name the behavior it matches.
+labels: [proposal]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Witchat does what the official iOS/macOS app does, on the same wire. Features the official apps
+        do not have belong upstream at [permissionlesstech/bitchat](https://github.com/permissionlesstech/bitchat) first.
+        See **Scope** in CONTRIBUTING.md for what is in and out.
+  - type: textarea
+    id: what
+    attributes:
+      label: What should change
+      description: What someone using witchat would see or be able to do.
+    validations:
+      required: true
+  - type: textarea
+    id: follows
+    attributes:
+      label: Official behavior it follows
+      description: The iOS/macOS file, type or constant, or the upstream pull request (`permissionlesstech/bitchat#N`), that does this today.
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: It needs no packet type, TLV, message format or Nostr kind of its own.
+          required: true
+        - label: It uses no code from `bitchat-android` or another copyleft source.
+          required: true
+  - type: textarea
+    id: deps
+    attributes:
+      label: New dependencies (optional)
+      description: Any crate it would add, with its license.

@@ -5,6 +5,7 @@ use crate::constants::*;
 use crate::packet::{pad_id, Packet};
 use crate::padding;
 use crate::payload_limits;
+use sha2::{Digest, Sha256};
 
 struct Reader<'a> {
     buf: &'a [u8],
@@ -97,16 +98,32 @@ pub fn encode(packet: &Packet, do_padding: bool) -> Option<Vec<u8>> {
     }
 
     let mut payload = packet.payload.clone();
+    let max_representable = if version == 2 { u32::MAX as usize } else { u16::MAX as usize };
     let mut is_compressed = false;
     let mut original_payload_size = None;
-    if compression::should_compress(&payload) {
-        let max_representable = if version == 2 { u32::MAX as usize } else { u16::MAX as usize };
-        if payload.len() <= max_representable {
-            if let Some(compressed) = compression::compress(&payload) {
-                original_payload_size = Some(payload.len());
-                payload = compressed;
-                is_compressed = true;
+    // Re-encode of a decoded packet: reuse the originator's wire bytes (see
+    // `WirePayload`). DEFLATE output is not canonical and clients use
+    // different encoders, so re-compressing can change the preimage a
+    // signature covers, and a relay re-encode on TTL decrement must not
+    // substitute its own encoding.
+    let wire = packet.wire_payload.as_ref().filter(|wire| {
+        let digest: [u8; 32] = Sha256::digest(&packet.payload).into();
+        wire.encodes_payload(digest)
+    });
+    if let Some(wire) = wire {
+        if wire.retained_compressed() {
+            if payload.len() > max_representable {
+                return None;
             }
+            payload = wire.retained_bytes().to_vec();
+            original_payload_size = Some(packet.payload.len());
+            is_compressed = true;
+        }
+    } else if payload.len() <= max_representable && compression::should_compress(&payload) {
+        if let Some(compressed) = compression::compress(&payload, packet.type_id) {
+            original_payload_size = Some(payload.len());
+            payload = compressed;
+            is_compressed = true;
         }
     }
 
@@ -119,10 +136,7 @@ pub fn encode(packet: &Packet, do_padding: bool) -> Option<Vec<u8>> {
     let has_route = !original_route.is_empty();
     let original_size_field_bytes = if is_compressed { length_field_bytes } else { 0 };
     let payload_data_size = payload.len() + original_size_field_bytes;
-    if version == 1 && payload_data_size > u16::MAX as usize {
-        return None;
-    }
-    if version == 2 && payload_data_size > u32::MAX as usize {
+    if payload_data_size > max_representable {
         return None;
     }
 
@@ -191,18 +205,10 @@ pub fn encode(packet: &Packet, do_padding: bool) -> Option<Vec<u8>> {
     }
 }
 
-pub fn decode(data: &[u8]) -> Option<Packet> {
-    if let Some(pkt) = decode_core(data) {
-        return Some(pkt);
-    }
-    let unpadded = padding::unpad(data);
-    if unpadded.as_slice() == data {
-        return None;
-    }
-    decode_core(&unpadded)
-}
-
-fn decode_core(raw: &[u8]) -> Option<Packet> {
+/// Decodes one frame. Trailing bytes, wire padding included, are ignored:
+/// the reader only consumes the frame's own fields, so no unpad step is
+/// needed (a shorter input can never decode where the full one failed).
+pub fn decode(raw: &[u8]) -> Option<Packet> {
     if raw.len() < V1_HEADER_SIZE + SENDER_ID_SIZE {
         return None;
     }
@@ -265,6 +271,7 @@ fn decode_core(raw: &[u8]) -> Option<Packet> {
     };
 
     let max_payload = payload_limits::max_payload_bytes(type_id);
+    let wire_payload;
     let payload = if is_compressed {
         let length_field_bytes = length_field_size(version);
         if payload_length < length_field_bytes {
@@ -275,16 +282,29 @@ fn decode_core(raw: &[u8]) -> Option<Packet> {
             return None;
         }
         let compressed_size = payload_length - length_field_bytes;
-        if compressed_size == 0 {
+        // The compressed stream is retained (`WirePayload`), so it gets the
+        // same per-type cap as the decoded payload (upstream #2087). A valid
+        // stream padded with empty stored blocks must not attach a file-sized
+        // blob to a 4 KiB announce.
+        if compressed_size == 0 || compressed_size > max_payload {
             return None;
         }
         let compressed = r.read_exact(compressed_size)?;
-        compression::decompress(compressed, original_size)?
+        // Keep the originator's compressed bytes so re-encodes and signature
+        // preimages reuse them (`WirePayload`).
+        let payload = compression::decompress(compressed, original_size, type_id)?;
+        wire_payload =
+            Some(crate::packet::WirePayload::retained(compressed.to_vec(), true, Sha256::digest(&payload).into()));
+        payload
     } else {
         if payload_length > max_payload {
             return None;
         }
-        r.read_exact(payload_length)?.to_vec()
+        // Uncompressed on the wire: mark it so re-encodes keep it that way
+        // even when the local policy would compress (`WirePayload`).
+        let payload = r.read_exact(payload_length)?.to_vec();
+        wire_payload = Some(crate::packet::WirePayload::retained(Vec::new(), false, Sha256::digest(&payload).into()));
+        payload
     };
 
     let signature = if has_signature {
@@ -296,7 +316,19 @@ fn decode_core(raw: &[u8]) -> Option<Packet> {
         None
     };
 
-    Some(Packet { version, type_id, sender_id, recipient_id, timestamp, payload, signature, ttl, route, is_rsr })
+    Some(Packet {
+        version,
+        type_id,
+        sender_id,
+        recipient_id,
+        timestamp,
+        payload,
+        signature,
+        ttl,
+        route,
+        is_rsr,
+        wire_payload,
+    })
 }
 
 pub fn fixed_id(bytes: &[u8]) -> [u8; SENDER_ID_SIZE] {
@@ -305,3 +337,7 @@ pub fn fixed_id(bytes: &[u8]) -> [u8; SENDER_ID_SIZE] {
     id.copy_from_slice(&padded);
     id
 }
+
+#[cfg(test)]
+#[path = "binary_tests.rs"]
+mod tests;

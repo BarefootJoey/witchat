@@ -1,8 +1,10 @@
 //! The app info sheet, opened by clicking `witchat/` (iOS: tapping
-//! `bitchat/`). `settings`: identity, voice, history, private-message
-//! relays and the panic wipe. `info`: features, symbols, privacy, how to use.
+//! `bitchat/`). `settings`: identity, verify, appearance, voice,
+//! notifications, history, Tor, private-message relays and the panic wipe,
+//! each in an iOS grouped card. `info` is in `info_view.rs`.
 
-use super::view::{BOLD, SYMBOL};
+use super::cards::{self, group};
+use super::view::BOLD;
 use super::{App, Message};
 use crate::theme;
 use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
@@ -25,6 +27,8 @@ pub(super) enum PanelMsg {
     ToggleBackground,
     ToggleAutostart,
     ToggleStayAwake,
+    ToggleShareInternet,
+    ToggleLiveVoice,
     RelayDraft(String),
     RelayAdd,
     RelayRemove(String),
@@ -32,6 +36,8 @@ pub(super) enum PanelMsg {
     AskWipe(bool),
     WipeNow,
     Copy(String),
+    /// A chat line's text, picked by right-click (iOS context menu Copy).
+    CopyMessage(String),
     Verify(super::verify_view::VerifyMsg),
     Tor(super::tor_view::TorMsg),
 }
@@ -63,10 +69,7 @@ impl App {
                 let next = if self.social.keep_history { "off" } else { "on" };
                 self.set_history(next);
             }
-            PanelMsg::ToggleNotifications => {
-                self.social.notifications_off = !self.social.notifications_off;
-                self.save_social();
-            }
+            PanelMsg::ToggleNotifications => self.set_notifications_off(!self.social.notifications_off),
             PanelMsg::ToggleBackground => {
                 self.social.quit_on_close = !self.social.quit_on_close;
                 self.save_social();
@@ -76,6 +79,19 @@ impl App {
                 self.social.stay_awake = !self.social.stay_awake;
                 self.save_social();
                 self.send(crate::mesh_worker::Command::StayAwake(self.social.stay_awake));
+            }
+            PanelMsg::ToggleLiveVoice => {
+                self.social.live_voice_off = !self.social.live_voice_off;
+                self.save_social();
+                if self.social.live_voice_off {
+                    self.talking.clear();
+                    self.mesh_talking.clear();
+                }
+            }
+            PanelMsg::ToggleShareInternet => {
+                self.social.share_internet = !self.social.share_internet;
+                self.save_social();
+                self.send(crate::mesh_worker::Command::Gateway(self.social.share_internet));
             }
             PanelMsg::RelayDraft(value) => {
                 self.panel.relay_draft = value;
@@ -102,8 +118,15 @@ impl App {
                 self.set_panel_tab(None);
                 self.panel = PanelState::default();
                 self.panic_wipe();
+                // iOS `ClipboardHelper.clearForPanic`: a copied message
+                // must not outlive the wipe.
+                return iced::clipboard::write(String::new());
             }
             PanelMsg::Copy(value) => return iced::clipboard::write(value),
+            PanelMsg::CopyMessage(value) => {
+                self.status = "message copied".into();
+                return iced::clipboard::write(value);
+            }
             PanelMsg::Verify(msg) => return self.on_verify(msg),
             PanelMsg::Tor(msg) => self.on_tor(msg),
         }
@@ -130,79 +153,110 @@ impl App {
         let tab_button = |label: &'static str, which: Tab| {
             button(text(label).size(13))
                 .on_press(Message::Panel(PanelMsg::Open(which)))
-                .padding([4, 12])
-                .style(theme::conv_button(tab == which))
+                .padding([3, 12])
+                .style(theme::segment(tab == which))
         };
+        // iOS segmented picker: the tabs share one track.
+        let tabs = container(
+            row![tab_button("settings", Tab::Settings), tab_button("debug", Tab::Debug), tab_button("info", Tab::Info)]
+                .spacing(2),
+        )
+        .padding(2)
+        .style(theme::segment_bar);
         let head = row![
             column![
-                text("witchat/").size(20).font(BOLD).color(theme::GREEN),
-                text("bitchat-compatible mesh chat for the desktop").size(11).color(theme::GRAY),
+                text("witchat/").size(20).font(BOLD).color(theme::p().green),
+                text("bitchat-compatible mesh chat for the desktop").size(11).color(theme::p().gray),
             ]
             .spacing(2),
             Space::with_width(Length::Fill),
-            tab_button("settings", Tab::Settings),
-            tab_button("debug", Tab::Debug),
-            tab_button("info", Tab::Info),
-            button(text("DONE").size(12).font(BOLD))
+            tabs,
+            button(text("DONE").size(13).font(BOLD).color(theme::p().green))
                 .on_press(Message::Panel(PanelMsg::Close))
-                .padding([4, 12])
-                .style(theme::accent_button),
+                .padding([4, 10])
+                .style(theme::icon_button),
         ]
-        .spacing(8)
+        .spacing(12)
         .align_y(Alignment::Center);
         let body = match tab {
             Tab::Settings => self.settings_tab(),
             Tab::Debug => self.debug_tab(),
-            Tab::Info => info_tab(),
+            Tab::Info => super::info_view::info_tab(),
         };
-        column![
+        let mut page = column![
             container(head).padding([10, 18]).width(Length::Fill).style(theme::header_bar),
-            scrollable(container(body).padding([12, 22]).max_width(760)).width(Length::Fill).height(Length::Fill),
-        ]
+            super::view::hairline(),
+        ];
+        // Above the scroll area, so a triple-click on the title shows it at
+        // once (iOS raises an alert); at the foot of settings it was out of
+        // sight and the wipe seemed not to fire.
+        if self.panel.confirm_wipe {
+            page = page.push(container(wipe_confirm()).padding([10, 22]).width(Length::Fill));
+        }
+        page.push(
+            scrollable(container(body).padding([12, 22]).max_width(760))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::scrollbar),
+        )
         .into()
     }
 
     fn settings_tab(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = vec![heading("IDENTITY")];
-        items.push(copy_row("nickname", format!("@{}", self.nickname), None));
-        items.push(copy_row("peer id", self.peer_id.clone(), None));
-        items.push(copy_row(
-            "fingerprint",
-            witchat_protocol::format_fingerprint(&self.fingerprint),
-            Some(self.fingerprint.clone()),
-        ));
+        let panel = |m: PanelMsg| Message::Panel(m);
+        // iOS `app_info.voice.live`; witchat shows who is talking live but
+        // does not play the stream, so the note still plays on click.
+        let live_voice = setting(
+            "live voice messages",
+            "streams as you speak in #mesh and to a secured peer in range; shows who is talking live. off: holding the mic records a voice note sent when you let go. voice never plays by itself; click ▶ to listen.",
+            Some(cards::switch(!self.social.live_voice_off, panel(PanelMsg::ToggleLiveVoice))),
+        );
+        let history = setting(
+            "save channel history",
+            "keeps #mesh and location-channel lines across restarts, as plaintext on this PC. private messages are never saved; one you sent that has not arrived waits encrypted for up to 24 h, then is dropped.",
+            Some(cards::switch(self.social.keep_history, panel(PanelMsg::ToggleHistory))),
+        );
+        let wipe = vec![
+            cards::action_row("panic wipe", true, panel(PanelMsg::AskWipe(true))),
+            note("erases all messages, keys, favorites, relays and identity. triple-clicking the witchat/ title does the same (asks to confirm)."),
+        ];
+        column![
+            group("identity", self.identity_rows()),
+            group("verify", self.verify_section()),
+            group("appearance", self.appearance_section()),
+            group("voice", vec![live_voice]),
+            group("notifications", self.background_section()),
+            group("privacy", vec![history]),
+            group("tor", self.tor_section()),
+            group("private message relays", self.relay_rows()),
+            group("danger zone", wipe),
+        ]
+        .spacing(theme::GROUP_SPACING)
+        .into()
+    }
+
+    fn identity_rows(&self) -> Vec<Element<'_, Message>> {
+        let mut items = vec![
+            copy_row("nickname", format!("@{}", self.nickname), None),
+            copy_row("peer id", self.peer_id.clone(), None),
+            copy_row(
+                "fingerprint",
+                witchat_protocol::format_fingerprint(&self.fingerprint),
+                Some(self.fingerprint.clone()),
+            ),
+        ];
         if !self.npub.is_empty() {
             items.push(copy_row("nostr", self.npub.clone(), Some(self.npub.clone())));
         }
         items.push(note(crate::key_protect::Protection::current().describe()));
-        items.push(heading("VERIFY"));
-        items.extend(self.verify_section());
-        items.push(heading("VOICE"));
-        items.push(setting(
-            "auto-play incoming voice: off",
-            "voice notes and push-to-talk never play by themselves; click ▶ to listen. an on/off switch may come later.",
-            None,
-        ));
+        items
+    }
 
-        items.push(heading("NOTIFICATIONS"));
-        items.extend(self.background_section());
-
-        items.push(heading("PRIVACY"));
-        let history = if self.social.keep_history { "on" } else { "off" };
-        items.push(setting(
-            "save channel history",
-            "keeps #mesh and location-channel lines across restarts, as plaintext on this PC. private messages are never saved; one you sent that has not arrived waits encrypted for up to 24 h, then is dropped.",
-            Some(toggle(history, Message::Panel(PanelMsg::ToggleHistory))),
-        ));
-
-        items.push(heading("TOR"));
-        items.extend(self.tor_section());
-
-        items.push(heading("PRIVATE MESSAGE RELAYS"));
-        items.push(note(
+    fn relay_rows(&self) -> Vec<Element<'_, Message>> {
+        let mut items = vec![note(
             "when the mesh can't reach a mutual favorite, private messages travel through these relays. \
              the built-in ones are well-known addresses that a network filter can block, so you can add your own.",
-        ));
+        )];
         for relay in DM_RELAYS {
             items.push(relay_row(relay, None));
         }
@@ -216,57 +270,26 @@ impl App {
                     .on_submit(Message::Panel(PanelMsg::RelayAdd))
                     .size(13)
                     .padding([4, 8])
-                    .style(theme::composer),
-                button(text("add").size(12))
-                    .on_press(Message::Panel(PanelMsg::RelayAdd))
-                    .padding([4, 12])
-                    .style(theme::accent_button),
+                    .style(theme::field),
+                cards::small_button("add", Message::Panel(PanelMsg::RelayAdd)),
             ]
             .spacing(8)
+            .align_y(Alignment::Center)
             .into(),
         );
         if let Some(err) = &self.panel.relay_error {
-            items.push(text(err.clone()).size(12).color(theme::WARN).into());
+            items.push(text(err.clone()).size(12).color(theme::p().warn).into());
         }
-
-        items.push(heading("DANGER ZONE"));
-        let wipe: Element<'_, Message> = if self.panel.confirm_wipe {
-            row![
-                text("wipe identity, chats, and peers?").size(14).font(BOLD).color(theme::ALERT),
-                button(text("wipe").size(12).font(BOLD))
-                    .on_press(Message::Panel(PanelMsg::WipeNow))
-                    .padding([4, 12])
-                    .style(theme::accent_button),
-                button(text("cancel").size(12))
-                    .on_press(Message::Panel(PanelMsg::AskWipe(false)))
-                    .padding([4, 12])
-                    .style(theme::accent_button),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            button(text("panic wipe").size(13).color(theme::ALERT))
-                .on_press(Message::Panel(PanelMsg::AskWipe(true)))
-                .padding([4, 12])
-                .style(theme::accent_button)
-                .into()
-        };
-        items.push(wipe);
-        items.push(note(
-            "erases all messages, keys, favorites, relays and identity. triple-clicking the witchat/ title does the same (asks to confirm).",
-        ));
-        column(items).spacing(8).into()
+        items
     }
 
     fn background_section(&self) -> Vec<Element<'_, Message>> {
-        let on_off = |on: bool| if on { "on" } else { "off" };
         let mut items = Vec::new();
         if self.background.can_notify() {
             items.push(setting(
                 "private messages and mentions",
                 "a notification while witchat is in the background. it names the sender, never the message.",
-                Some(toggle(on_off(!self.social.notifications_off), Message::Panel(PanelMsg::ToggleNotifications))),
+                Some(cards::switch(!self.social.notifications_off, Message::Panel(PanelMsg::ToggleNotifications))),
             ));
         } else {
             items.push(note("notifications are not available on this system."));
@@ -275,7 +298,7 @@ impl App {
             items.push(setting(
                 "keep running when closed",
                 "closing the window leaves witchat in the tray, still relaying for the mesh and receiving messages. quit from the tray icon.",
-                Some(toggle(on_off(!self.social.quit_on_close), Message::Panel(PanelMsg::ToggleBackground))),
+                Some(cards::switch(!self.social.quit_on_close, Message::Panel(PanelMsg::ToggleBackground))),
             ));
         }
         if crate::autostart::supported() {
@@ -287,117 +310,25 @@ impl App {
             items.push(setting(
                 "start at login",
                 about,
-                Some(toggle(on_off(self.background.autostart), Message::Panel(PanelMsg::ToggleAutostart))),
+                Some(cards::switch(self.background.autostart, Message::Panel(PanelMsg::ToggleAutostart))),
             ));
         }
         items.push(setting(
             "stay awake while relaying",
             "while plugged in, this PC does not fall asleep on its own, so phones nearby keep a relay. closing the lid or choosing sleep still works; on battery it sleeps as usual.",
-            Some(toggle(on_off(self.social.stay_awake), Message::Panel(PanelMsg::ToggleStayAwake))),
+            Some(cards::switch(self.social.stay_awake, Message::Panel(PanelMsg::ToggleStayAwake))),
+        ));
+        items.push(setting(
+            "share internet with the mesh",
+            "phones nearby with no connection of their own can post and read location channels through this PC. it carries only public location chat that is already signed on the phone; it cannot read or change it.",
+            Some(cards::switch(self.social.share_internet, Message::Panel(PanelMsg::ToggleShareInternet))),
         ));
         items
     }
 }
 
-fn info_tab() -> Element<'static, Message> {
-    let mut items: Vec<Element<'static, Message>> = vec![heading("FEATURES")];
-    for (title, about) in FEATURES {
-        items.push(setting(title, about, None));
-    }
-    items.push(heading("SYMBOLS"));
-    for (glyph, color, about) in symbols() {
-        items.push(
-            row![
-                container(text(glyph).size(14).font(SYMBOL).color(color)).width(44),
-                text(about).size(13).color(theme::GREEN_SOFT),
-            ]
-            .align_y(Alignment::Center)
-            .into(),
-        );
-    }
-    items.push(heading("PRIVACY"));
-    for (title, about) in PRIVACY {
-        items.push(setting(title, about, None));
-    }
-    items.push(heading("HOW TO USE"));
-    for line in HOW_TO {
-        items.push(text(format!("• {line}")).size(13).color(theme::GREEN_SOFT).into());
-    }
-    items.push(heading("ABOUT"));
-    items.push(note(concat!(
-        "witchat ",
-        env!("CARGO_PKG_VERSION"),
-        " · MIT license · an independent client, not affiliated with the official bitchat apps."
-    )));
-    column(items).spacing(8).into()
-}
-
-const FEATURES: &[(&str, &str)] = &[
-    ("offline communication", "works without internet using Bluetooth low energy"),
-    ("end-to-end encryption", "private messages encrypted with the noise protocol"),
-    ("extended range", "messages can relay through other peers on the mesh"),
-    ("mentions", "use @nickname to notify specific people"),
-    ("favorites", "mutual favorites can message over nostr when out of range"),
-    ("local channels", "geohash channels to chat with people in nearby regions over decentralized relays"),
-    ("voice and files", "voice notes, photos and PDFs over the mesh, encrypted in private chats"),
-    (
-        "payments",
-        "cashu tokens and lightning invoices travel as chat; tap a chip to open a wallet. witchat is not a wallet",
-    ),
-];
-
-const IDENTITY_NOTE: &str = if cfg!(windows) {
-    "your identity is a keypair created on this PC, encrypted for your Windows account (DPAPI); panic wipe replaces it"
-} else {
-    "your identity is a keypair created on this PC, encrypted with the session keyring when it is available; panic wipe replaces it"
-};
-
-const PRIVACY: &[(&str, &str)] = &[
-    ("no tracking", "no accounts, no phone numbers, no data collection"),
-    ("device-local identity", IDENTITY_NOTE),
-    ("quiet notifications", "notifications name who wrote, never what they wrote"),
-    ("panic mode", "triple-click witchat/ to wipe identity, chats, and peers this PC has met (asks to confirm)"),
-];
-
-const HOW_TO: &[&str] = &[
-    "click your nickname at the top to change it",
-    "pick #mesh, a location channel or a person in the sidebar",
-    "#location channels… lists your block-to-region cells, bookmarks and teleport",
-    "verify someone: they scan your QR in settings; you scan theirs with the camera or a picture",
-    "type / for commands; Tab completes. /pay sends a cashu token (public chats need /pay <token> public)",
-    "+ or drag a file in to send it; the mic button records a voice note",
-    "/clear empties the open chat",
-    "/ping nick and /trace nick check how a mesh peer is reached",
-    "closing the window keeps witchat in the tray (settings > notifications); quit from the tray icon",
-];
-
-fn symbols() -> [(&'static str, iced::Color, &'static str); 10] {
-    [
-        ("★", theme::GOLD, "favorite: enables offline messages via nostr when mutual"),
-        ("☾", theme::GRAY, "they favorited you; favorite them back to make it mutual"),
-        ("✓", theme::VERIFIED, "identity verified (fingerprint compared or QR scanned)"),
-        (
-            "·",
-            theme::GRAY,
-            "private message sent, waiting for the phone (\"queued\": resent when they are back, up to 24 h)",
-        ),
-        ("✓", theme::GREEN_DIM, "delivered"),
-        ("✓✓", theme::GREEN, "read"),
-        ("✉", theme::ORANGE, "unread private messages"),
-        ("●", theme::GREEN, "talking live (push-to-talk); the voice note follows"),
-        ("🎤", theme::ORANGE, "orange mic: someone is talking in #mesh, wait your turn"),
-        ("⚑", theme::GOLD, "bookmarked location channel"),
-    ]
-}
-
-fn heading(label: &str) -> Element<'_, Message> {
-    container(text(label).size(11).font(BOLD).color(theme::GRAY))
-        .padding(iced::Padding { top: 14.0, ..iced::Padding::ZERO })
-        .into()
-}
-
 pub(super) fn note(body: &str) -> Element<'_, Message> {
-    text(body).size(12).color(theme::GRAY).into()
+    text(body).size(12).color(theme::p().gray).into()
 }
 
 pub(super) fn setting<'a>(
@@ -413,40 +344,49 @@ pub(super) fn setting_with<'a>(
     about: Element<'a, Message>,
     control: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let words = column![text(title).size(14).color(theme::GREEN), about].spacing(2);
+    let words = column![text(title).size(14).color(theme::p().green), about].spacing(2);
     match control {
         Some(control) => row![words.width(Length::Fill), control].spacing(16).align_y(Alignment::Center).into(),
         None => words.into(),
     }
 }
 
-pub(super) fn toggle(state: &str, press: Message) -> Element<'_, Message> {
-    button(text(state).size(12).font(BOLD)).on_press(press).padding([4, 14]).style(theme::accent_button).into()
-}
-
 /// `label  value  [copy]`; `copy` is the raw value when it differs from the shown one.
 fn copy_row(label: &str, shown: String, copy: Option<String>) -> Element<'_, Message> {
     let mut line = row![
-        container(text(label).size(12).color(theme::GRAY)).width(100),
-        text(shown.clone()).size(13).color(theme::ORANGE).width(Length::Fill),
+        container(text(label).size(12).color(theme::p().gray)).width(100),
+        text(shown.clone()).size(13).color(theme::p().orange).width(Length::Fill),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
     if !shown.is_empty() {
-        line = line.push(
-            button(text("copy").size(11))
-                .on_press(Message::Panel(PanelMsg::Copy(copy.unwrap_or(shown))))
-                .padding([2, 8])
-                .style(theme::accent_button),
-        );
+        line = line.push(cards::small_button("copy", Message::Panel(PanelMsg::Copy(copy.unwrap_or(shown)))));
     }
     line.into()
 }
 
 fn relay_row(url: &str, remove: Option<Message>) -> Element<'_, Message> {
     let tail: Element<'_, Message> = match remove {
-        Some(msg) => button(text("remove").size(11)).on_press(msg).padding([2, 8]).style(theme::accent_button).into(),
-        None => text("built in").size(11).color(theme::GRAY).into(),
+        Some(msg) => cards::small_button("remove", msg),
+        None => text("built in").size(11).color(theme::p().gray).into(),
     };
-    row![text(url).size(13).color(theme::GREEN_SOFT).width(Length::Fill), tail].align_y(Alignment::Center).into()
+    row![text(url).size(13).color(theme::p().green_soft).width(Length::Fill), tail].align_y(Alignment::Center).into()
+}
+
+/// The wipe question, shown under the panel header while it is pending.
+fn wipe_confirm<'a>() -> Element<'a, Message> {
+    row![
+        text("wipe identity, chats, and peers?").size(14).font(BOLD).color(theme::p().alert),
+        button(text("wipe").size(12).font(BOLD))
+            .on_press(Message::Panel(PanelMsg::WipeNow))
+            .padding([4, 12])
+            .style(theme::accent_button),
+        button(text("cancel").size(12))
+            .on_press(Message::Panel(PanelMsg::AskWipe(false)))
+            .padding([4, 12])
+            .style(theme::accent_button),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .into()
 }

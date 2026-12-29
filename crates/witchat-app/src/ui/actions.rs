@@ -1,5 +1,5 @@
 //! GUI-scoped commands: `/clear`, `/block`, `/unblock`, `/leave`, `/geo`,
-//! `/history`, `/help`, location-channel membership, and the panic wipe.
+//! `/history`, `/help`, `/group` (in `groups`), location-channel membership, and the panic wipe.
 
 use super::App;
 use crate::inbox::{Conversation, Inbox};
@@ -28,6 +28,7 @@ impl App {
             "/pay" => self.pay(arg),
             "/hug" | "/slap" => self.emote(cmd, arg),
             "/ping" | "/trace" => self.mesh_diagnostic(cmd, arg),
+            "/group" => self.run_group(arg),
             "/block" => self.block(arg, true),
             "/unblock" => self.block(arg, false),
             _ => return false,
@@ -127,6 +128,7 @@ impl App {
             Conversation::Geo(_) | Conversation::GeoDm { .. } => {
                 self.set_error("location chats are text only (as on iOS)".into())
             }
+            Conversation::Group(_) => self.set_error("group chats are text only (as on iOS)".into()),
         }
     }
 
@@ -156,7 +158,7 @@ impl App {
         }
     }
 
-    fn block(&mut self, arg: &str, on: bool) {
+    pub(super) fn block(&mut self, arg: &str, on: bool) {
         let verb = if on { "blocked" } else { "unblocked" };
         let conv = self.selected.clone();
         if let Conversation::GeoDm { cell, pubkey } = &conv {
@@ -169,6 +171,7 @@ impl App {
                 };
                 if changed {
                     self.save_social();
+                    self.push_contacts();
                 }
                 self.inbox.push_system(&conv, format!("{verb} {name}"));
                 return;
@@ -178,6 +181,7 @@ impl App {
             if !on {
                 let n = std::mem::take(&mut self.social.blocked_geo).len();
                 self.save_social();
+                self.push_contacts();
                 self.inbox.push_system(&conv, format!("cleared {n} location-channel blocks"));
                 return;
             }
@@ -188,6 +192,7 @@ impl App {
             }
             self.social.blocked_geo.extend(ids.iter().cloned());
             self.save_social();
+            self.push_contacts();
             self.inbox.remove_where(|e| matches!(e.conv, Conversation::Geo(_)) && ids.contains(&e.line.id));
             self.inbox.push_system(&conv, format!("{verb} {arg}"));
             return;
@@ -204,7 +209,7 @@ impl App {
             self.set_error("fingerprint unknown until the peer announces".into());
             return;
         };
-        if Social::set(&mut self.social.blocked, &fp, on) {
+        if self.social.set_blocked(&fp, on) {
             self.save_social();
             self.push_contacts();
         }
@@ -218,9 +223,11 @@ impl App {
     /// Emergency wipe, like iOS triple-tap: forget every message, peer,
     /// favorite and channel, and have the worker replace the identity.
     pub(super) fn panic_wipe(&mut self) {
+        // Close the live gate before the worker hears Panic, so no burst
+        // queues behind it and goes out under the new identity.
+        self.recorder.panic();
         self.send(Command::Panic);
         self.voice.stop();
-        self.recorder.finish(false);
         self.record_target = None;
         self.talking.clear();
         self.mesh_talking.clear();
@@ -228,27 +235,24 @@ impl App {
         self.roster = Roster::default();
         let tor_proxy = self.social.tor_proxy.take();
         self.social = Social::default();
+        self.social.tor_proxy = tor_proxy;
         self.background.forget();
         self.joined.clear();
         self.linking.clear();
         self.draft.clear();
         self.location = Default::default();
+        self.notices = Default::default();
+        // The worker wipes the sealed book and sends the empty one.
+        self.groups.list.clear();
         self.selected = Conversation::Mesh;
-        self.show_fingerprint = false;
-        if let Some(err) = self.wipe_history() {
-            self.set_error(err);
+        self.card = Default::default();
+        let mut errors: Vec<_> = self.wipe_history().into_iter().collect();
+        if let Err(err) = Social::wipe(&self.social_path, self.social.tor_proxy.as_deref()) {
+            errors.push(format!("could not wipe settings: {err:#}"));
+        }
+        if !errors.is_empty() {
+            self.set_error(errors.join(". "));
             return;
-        }
-        if let Some(path) = &self.social_path {
-            if let Err(err) = Social::remove_files(path) {
-                self.set_error(format!("wipe could not delete {}: {err}", path.display()));
-                return;
-            }
-        }
-        // A wipe must not quietly expose the IP address: Tor stays on.
-        if tor_proxy.is_some() {
-            self.social.tor_proxy = tor_proxy;
-            self.save_social();
         }
         self.error = None;
         self.status = "wiped: new identity, no history".into();

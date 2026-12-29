@@ -1,20 +1,34 @@
-use crate::events::{ChatLine, MeshEvent};
+use crate::events::MeshEvent;
 use crate::peers::PeerTable;
 use crate::private_chat::DmState;
 use crate::session::SessionTable;
 use std::collections::{HashSet, VecDeque};
 use witchat_crypto::{sign_packet, Identity};
-use witchat_protocol::fragment::FragmentAssembler;
-use witchat_protocol::{split_packet, Announcement, ChatMessage, Fragment, MessageType, Packet, PeerId, DEFAULT_TTL};
+use witchat_protocol::fragment::{FragmentAssembler, FragmentEnvelope};
+use witchat_protocol::{split_packet, Announcement, Fragment, MessageType, Packet, PeerId, DEFAULT_TTL};
 
 const DEDUP_CAP: usize = 4096;
 const RELAYED_FOR_CAP: usize = 4096;
 
 /// BLE frames for `packet`, fragmented so each fits one write of
 /// `link_limit` bytes when the link's MTU is known.
+///
+/// Only a directed plain file (the legacy `fileTransfer` fallback) keeps
+/// Android's 256-piece ceiling; everything else, private media and public
+/// files included, goes in link-sized pieces up to the receivers' 10,000, as
+/// iOS `BLEService+OutboundTransport`. Forcing 256 made a 157 KB private file
+/// and a 139 KB public photo go in pieces over the 524-byte link, and
+/// Windows' long writes to the iPhone failed with "too many prepare writes"
+/// (lab, 18 Dec 2026).
 pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8>> {
     let len = packet.encode(false).map_or(0, |b| b.len());
-    let chunk = witchat_protocol::fragment::chunk_for_link(link_limit, len);
+    let legacy_directed_file = packet.type_id == MessageType::FileTransfer as u8 && packet.recipient_id.is_some();
+    let max_pieces = if legacy_directed_file {
+        witchat_protocol::fragment::MAX_FRAGMENTS
+    } else {
+        witchat_protocol::fragment::MAX_RECEIVED_FRAGMENTS
+    };
+    let chunk = witchat_protocol::fragment::chunk_for_link(link_limit, len, max_pieces);
     match split_packet(packet, Some(chunk)) {
         Some(parts) => parts.into_iter().filter_map(|p| p.encode(false)).collect(),
         None => packet.encode(false).into_iter().collect(),
@@ -29,6 +43,8 @@ pub struct MeshRouter {
     seen: HashSet<String>,
     seen_order: VecDeque<String>,
     pub(crate) gossip: crate::gossip::Gossip,
+    /// Whom we asked for sync, to judge sync replies.
+    pub(crate) sync_asks: crate::sync_asks::SyncAsks,
     pub(crate) stats: crate::stats::MeshStats,
     /// Senders we relayed for, only ever shown as a count.
     pub(crate) relayed_for: HashSet<String>,
@@ -40,6 +56,10 @@ pub struct MeshRouter {
     pub(crate) diag: crate::mesh_diag::MeshDiag,
     pub courier: crate::courier::CourierState,
     pub prekeys: crate::prekeys::PrekeyState,
+    pub(crate) board: crate::board::BoardStore,
+    pub(crate) vouch: crate::vouch::VouchState,
+    pub(crate) groups: crate::group::GroupState,
+    pub(crate) carrier: crate::carrier::CarrierState,
 }
 
 impl MeshRouter {
@@ -52,6 +72,7 @@ impl MeshRouter {
             seen: HashSet::new(),
             seen_order: VecDeque::new(),
             gossip: Default::default(),
+            sync_asks: Default::default(),
             stats: Default::default(),
             relayed_for: HashSet::new(),
             relay_enabled: true,
@@ -60,6 +81,10 @@ impl MeshRouter {
             diag: Default::default(),
             courier: Default::default(),
             prekeys: Default::default(),
+            board: Default::default(),
+            vouch: Default::default(),
+            groups: Default::default(),
+            carrier: Default::default(),
         }
     }
 
@@ -74,6 +99,7 @@ impl MeshRouter {
             self.identity.signing_public().to_vec(),
         );
         announcement.capabilities = Some(self.local_capabilities());
+        announcement.bridge_geohash = self.carrier.bridge.clone();
         let neighbors = self.diag.neighbors(std::time::Instant::now());
         announcement.direct_neighbors = (!neighbors.is_empty()).then_some(neighbors);
         let payload = announcement.encode()?;
@@ -81,10 +107,6 @@ impl MeshRouter {
         packet.ttl = DEFAULT_TTL;
         sign_packet(&mut packet, self.identity.signing_key());
         Some(packet)
-    }
-
-    pub fn build_leave(&self) -> Packet {
-        Packet::new(MessageType::Leave as u8, self.identity.sender_id(), Vec::new())
     }
 
     pub fn build_public_message(&self, content: &str) -> Option<Packet> {
@@ -103,6 +125,15 @@ impl MeshRouter {
     }
 
     pub fn ingest(&mut self, raw: &[u8]) -> Ingest {
+        self.ingest_via(raw, None)
+    }
+
+    /// Ingest a frame that arrived over the link bound to `neighbor`. Only
+    /// that neighbor is refreshed as live by the frame itself (iOS updates
+    /// `lastSeen` for the peer it received from, not the claimed sender);
+    /// the sender counts as live only through what proves it: a verified
+    /// announce or a Noise payload that decrypts.
+    pub fn ingest_via(&mut self, raw: &[u8], neighbor: Option<&PeerId>) -> Ingest {
         let Some(packet) = Packet::decode(raw) else {
             tracing::debug!(
                 bytes = raw.len(),
@@ -112,7 +143,7 @@ impl MeshRouter {
             self.drop_packet("undecodable");
             return Ingest::default();
         };
-        self.ingest_packet(packet)
+        self.ingest_packet_via(packet, neighbor)
     }
 
     /// The peer at the other end of a link, when `raw` is its own signed
@@ -134,6 +165,10 @@ impl MeshRouter {
     }
 
     pub fn ingest_packet(&mut self, packet: Packet) -> Ingest {
+        self.ingest_packet_via(packet, None)
+    }
+
+    fn ingest_packet_via(&mut self, packet: Packet, neighbor: Option<&PeerId>) -> Ingest {
         let mut out = Ingest::default();
         let type_name = MessageType::from_u8(packet.type_id).map(|t| t.as_str()).unwrap_or("unknown");
         tracing::debug!(
@@ -146,10 +181,16 @@ impl MeshRouter {
             ttl = packet.ttl,
             "ingest packet"
         );
+        if !self.sync_reply_accepted(&packet, neighbor) || !self.clock_accepted(&packet) {
+            return out;
+        }
         if !self.mark_seen(&packet, &mut out.duplicate) {
             tracing::trace!(ty = type_name, "drop: duplicate");
             self.drop_packet("duplicate");
             return out;
+        }
+        if let Some(neighbor) = neighbor {
+            self.peers.touch(neighbor);
         }
 
         if packet.type_id == MessageType::Fragment as u8 {
@@ -162,10 +203,34 @@ impl MeshRouter {
                         chunk = frag.data.len(),
                         "fragment"
                     );
-                    self.remember_public(&packet);
-                    let broadcast = crate::gossip::Gossip::broadcast(&packet);
-                    if let Some(reassembled) = self.assembler.ingest_from(frag, broadcast) {
-                        return self.ingest_packet(reassembled);
+                    // As iOS `BLEFragmentHandler` (upstream #2105): never a
+                    // fragment inside a fragment, and REQUEST_SYNC is
+                    // link-local, so a relayed or replayed piece of one is
+                    // dropped before it is stored or assembled.
+                    let request_sync = frag.original_type == MessageType::RequestSync as u8;
+                    if frag.original_type == MessageType::Fragment as u8
+                        || (request_sync && (packet.ttl != 0 || packet.is_rsr))
+                    {
+                        self.drop_packet("fragment not allowed");
+                        return out;
+                    }
+                    if !request_sync {
+                        self.remember_public(&packet);
+                    }
+                    // Sync hands our own pieces back; keep them for gossip,
+                    // but there is nothing of ours to reassemble.
+                    if packet.sender_id == self.identity.sender_id() {
+                        return out;
+                    }
+                    let envelope = FragmentEnvelope {
+                        sender: packet.sender_id,
+                        broadcast: crate::gossip::Gossip::broadcast(&packet),
+                        rsr: packet.is_rsr,
+                    };
+                    // The whole packet is judged again, as iOS: a sync
+                    // reply must be one sync serves, from the peer we asked.
+                    if let Some(reassembled) = self.assembler.ingest(envelope, frag) {
+                        return self.ingest_packet_via(reassembled, neighbor);
                     }
                 }
                 None => {
@@ -189,11 +254,6 @@ impl MeshRouter {
             return out;
         }
         self.count_received(type_name);
-        // Sync replays (`is_rsr`) are stored copies served by a neighbor; they
-        // say nothing about whether the original sender is reachable now.
-        if !packet.is_rsr {
-            self.peers.touch(&sender);
-        }
         let sender_hex = sender.hex.clone();
         self.dispatch(sender, packet, &mut out);
         if out.relay.is_some() {
@@ -207,20 +267,35 @@ impl MeshRouter {
         out
     }
 
+    /// iOS ignores an unverified announce outright ("no backward
+    /// compatibility"): no peer entry, topology, sync record or relay. Keeping
+    /// one would let a stranger plant keys under an id or fingerprint that
+    /// signature checks, vouches, invites and relay drops later trust.
+    fn drop_unverified_announce(&mut self, sender: &PeerId) {
+        tracing::debug!(sender = %sender.hex, "drop: unverified announce");
+        self.drop_packet("announce unverified");
+    }
+
     fn dispatch(&mut self, sender: PeerId, packet: Packet, out: &mut Ingest) {
         match MessageType::from_u8(packet.type_id) {
             Some(MessageType::Announce) if packet.is_rsr => match Announcement::decode(&packet.payload) {
                 Some(ann) => {
                     tracing::debug!(nick = %ann.nickname, sender = %sender.hex, "announce replayed by sync; not marking reachable");
+                    if !self.announce_trust(&sender, &packet, &ann).verified {
+                        self.drop_unverified_announce(&sender);
+                        return;
+                    }
                     self.remember_public(&packet);
                     let nick = ann.nickname.clone();
-                    let verified = self.announce_trust(&sender, &packet, &ann).verified;
-                    if self.peers.learn_announce(sender.clone(), ann, verified) {
+                    let before = self.peers.get(&sender).map(|p| p.nickname.clone());
+                    let new = self.peers.learn_announce(sender.clone(), ann, true);
+                    // A verified replay renames a known peer (iOS takes the
+                    // nickname from any verified announce); tell the UI too.
+                    let renamed = self.peers.get(&sender).is_some_and(|p| before.is_some_and(|b| b != p.nickname));
+                    if new || renamed {
                         out.events.push(MeshEvent::PeerKnown(sender.clone(), nick));
                     }
-                    if verified {
-                        self.drain_prekey_bundle(&sender);
-                    }
+                    self.drain_prekey_bundle(&sender);
                 }
                 None => {
                     tracing::debug!(sender = %sender.hex, "drop: replayed announce TLV decode failed");
@@ -241,22 +316,21 @@ impl MeshRouter {
                         "announce"
                     );
                     let trust = self.announce_trust(&sender, &packet, &ann);
-                    if !trust.verified && self.peers.get(&sender).is_some_and(|p| p.verified) {
-                        tracing::debug!(sender = %sender.hex, "drop: unverified announce for a verified peer");
-                        self.drop_packet("announce contradicts verified peer");
+                    if !trust.verified {
+                        self.drop_unverified_announce(&sender);
                         return;
                     }
                     self.learn_topology(&packet, &ann);
                     self.remember_public(&packet);
                     let direct = trust.direct;
                     let peer = self.peers.upsert_announce(sender.clone(), ann, trust);
-                    if trust.verified {
-                        self.drain_prekey_bundle(&sender);
-                    }
+                    self.drain_prekey_bundle(&sender);
+                    self.attempt_vouch(&sender, out);
                     if direct {
                         out.outbox.extend(self.maybe_request_sync(&sender));
                         out.outbox.extend(self.maybe_request_prekey_sync(&sender));
                         out.outbox.extend(self.maybe_request_fragment_sync(&sender));
+                        out.outbox.extend(self.maybe_request_board_sync(&sender));
                     }
                     self.courier_encounter(&sender, out);
                     out.events.push(MeshEvent::PeerDiscovered(peer.id, peer.nickname));
@@ -270,40 +344,8 @@ impl MeshRouter {
                 }
                 out.relay = self.maybe_relay(&packet);
             }
-            Some(MessageType::Leave) => {
-                self.gossip.forget_peer(&packet.sender_id);
-                out.events.push(MeshEvent::PeerLost(sender));
-                out.relay = self.maybe_relay(&packet);
-            }
-            Some(MessageType::Message) => {
-                match decode_public_content(&packet.payload) {
-                    Some(content) => {
-                        let from =
-                            self.peers.get(&sender).map(|p| p.nickname.clone()).unwrap_or_else(|| sender.short());
-                        tracing::debug!(sender = %sender.hex, chars = content.len(), "public message");
-                        self.remember_public(&packet);
-                        out.events.push(MeshEvent::PublicMessage(ChatLine {
-                            id: format!("{}-{}", sender.hex, packet.timestamp),
-                            from,
-                            peer_id: Some(sender),
-                            content,
-                            timestamp_ms: packet.timestamp,
-                            is_self: false,
-                            is_private: false,
-                        }));
-                    }
-                    None => {
-                        tracing::debug!(
-                            sender = %sender.hex,
-                            payload = packet.payload.len(),
-                            prefix = %hex_prefix(&packet.payload, 16),
-                            "drop: public payload is not UTF-8 or legacy ChatMessage"
-                        );
-                        self.drop_packet("public payload undecodable");
-                    }
-                }
-                out.relay = self.maybe_relay(&packet);
-            }
+            Some(MessageType::Leave) => self.handle_leave(sender, &packet, out),
+            Some(MessageType::Message) => self.handle_public_message(&sender, &packet, out),
             Some(MessageType::NoiseHandshake) => self.handle_handshake(&sender, &packet, out),
             Some(MessageType::NoiseEncrypted) => self.handle_encrypted(&sender, &packet, out),
             Some(MessageType::RequestSync) => self.handle_request_sync(&sender, &packet, out),
@@ -313,13 +355,19 @@ impl MeshRouter {
             Some(MessageType::Pong) => self.on_pong(&sender, &packet, out),
             Some(MessageType::CourierEnvelope) => self.handle_courier(&sender, &packet, out),
             Some(MessageType::PrekeyBundle) => self.handle_prekey_bundle(&sender, &packet, out),
+            Some(MessageType::BoardPost) => self.handle_board(&sender, &packet, out),
+            Some(MessageType::GroupMessage) => self.handle_group_message(&sender, &packet, out),
+            Some(MessageType::NostrCarrier) => self.handle_carrier(&sender, &packet, out),
+            // `AnnounceV2`: parsed and ignored but relayed, as iOS.
             Some(other) => {
                 tracing::debug!(ty = other.as_str(), "unhandled type (relay if ttl allows)");
                 out.relay = self.maybe_relay(&packet);
             }
+            // iOS `case .none`: an unknown type is unauthenticated bytes up
+            // to the payload limit, so it is dropped, not relayed.
             None => {
-                tracing::debug!(type_id = packet.type_id, "unknown type (relay if ttl allows)");
-                out.relay = self.maybe_relay(&packet);
+                tracing::debug!(type_id = packet.type_id, "drop: unknown type");
+                self.drop_packet("unknown type");
             }
         }
     }
@@ -353,7 +401,9 @@ impl MeshRouter {
     fn mark_seen(&mut self, packet: &Packet, duplicate: &mut Option<String>) -> bool {
         let key = Self::dedup_key(packet);
         if !self.seen.insert(key.clone()) {
-            *duplicate = Some(key);
+            if crate::relay_policy::cancels_on_duplicate(packet) {
+                *duplicate = Some(key);
+            }
             return false;
         }
         self.seen_order.push_back(key);
@@ -374,6 +424,8 @@ pub struct Ingest {
     /// A copy we already had arrived (its [`MeshRouter::dedup_key`]); a relay
     /// of it still waiting can be dropped.
     pub duplicate: Option<String>,
+    /// Group packets for the app to gift-wrap and publish over Nostr.
+    pub nostr: Vec<crate::group::NostrSend>,
 }
 
 fn hex_id(bytes: &[u8]) -> String {
@@ -384,115 +436,18 @@ fn hex_prefix(bytes: &[u8], n: usize) -> String {
     witchat_protocol::hexutil::encode(&bytes[..bytes.len().min(n)])
 }
 
-/// Official public chat payload is UTF-8. Fall back to the pre-rewrite
-/// `BitchatMessage` binary envelope so older lab captures still decode.
-fn decode_public_content(payload: &[u8]) -> Option<String> {
-    if payload.is_empty() {
-        return None;
-    }
-    if let Ok(text) = std::str::from_utf8(payload) {
-        return Some(text.to_string());
-    }
-    ChatMessage::decode(payload).map(|msg| msg.content)
-}
+#[cfg(test)]
+#[path = "router_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use witchat_crypto::Identity;
-    use witchat_protocol::RequestSync;
+#[path = "router_fragment_tests.rs"]
+mod fragment_tests;
 
-    #[test]
-    fn announce_and_public_message_roundtrip_two_routers() {
-        let a = MeshRouter::new(Identity::generate("alice"));
-        let mut b = MeshRouter::new(Identity::generate("bob"));
-        let announce = a.build_announce().unwrap();
-        let ingest = b.ingest(&announce.encode(true).unwrap());
-        assert!(ingest.events.iter().any(|e| matches!(e, MeshEvent::PeerDiscovered(_, nick) if nick == "alice")));
+#[cfg(test)]
+#[path = "router_liveness_tests.rs"]
+mod liveness_tests;
 
-        let msg = a.build_public_message("hello from alice").unwrap();
-        let ingest = b.ingest(&msg.encode(true).unwrap());
-        let found = ingest.events.iter().find_map(|e| match e {
-            MeshEvent::PublicMessage(line) => Some(line.content.clone()),
-            _ => None,
-        });
-        assert_eq!(found.as_deref(), Some("hello from alice"));
-        let frames = a.outbound_frames(&msg);
-        assert!(frames[0].len() < 256, "BLE writes stay unpadded so they fit Windows ATT MTU; phones still decode");
-        assert!(Packet::decode(&frames[0]).is_some());
-    }
-
-    #[test]
-    fn ttl_decrements_on_relay() {
-        let mut a = MeshRouter::new(Identity::generate("alice"));
-        let mut packet = a.build_public_message("hop").unwrap();
-        packet.ttl = 3;
-        let ingest = a.ingest_packet(packet.clone());
-        assert!(ingest.relay.is_none()); // self is ignored
-        let mut b = MeshRouter::new(Identity::generate("bob"));
-        let ingest = b.ingest_packet(packet);
-        assert_eq!(ingest.relay.unwrap().ttl, 2);
-    }
-
-    #[test]
-    fn official_utf8_payload_is_not_bitchat_message_binary() {
-        let a = MeshRouter::new(Identity::generate("alice"));
-        let mut b = MeshRouter::new(Identity::generate("bob"));
-        let _ = b.ingest_packet(a.build_announce().unwrap());
-        let mut packet = Packet::new(MessageType::Message as u8, a.identity.sender_id(), b"hello mesh".to_vec());
-        packet.ttl = 7;
-        let ingest = b.ingest_packet(packet);
-        let found = ingest.events.iter().find_map(|e| match e {
-            MeshEvent::PublicMessage(line) => Some(line.content.clone()),
-            _ => None,
-        });
-        assert_eq!(found.as_deref(), Some("hello mesh"));
-        assert!(ChatMessage::decode(b"hello mesh").is_none());
-    }
-
-    #[test]
-    fn sync_replayed_announce_does_not_mark_peer_reachable() {
-        let a = MeshRouter::new(Identity::generate("ghost"));
-        let mut b = MeshRouter::new(Identity::generate("bob"));
-        let mut replay = a.build_announce().unwrap();
-        replay.ttl = 0;
-        replay.is_rsr = true;
-        let ingest = b.ingest_packet(replay);
-        assert!(
-            matches!(ingest.events.as_slice(), [MeshEvent::PeerKnown(_, nick)] if nick == "ghost"),
-            "a cached announce is known-but-offline, not PeerDiscovered"
-        );
-        assert!(ingest.outbox.is_empty(), "do not ask an absent peer to sync");
-        let known = b.peers.get(&a.local_peer_id()).expect("identity is still learned");
-        assert_eq!(known.nickname, "ghost");
-        assert!(!known.connected);
-    }
-
-    #[test]
-    fn direct_announce_asks_for_gossip_sync_with_a_filter() {
-        let a = MeshRouter::new(Identity::generate("alice"));
-        let mut b = MeshRouter::new(Identity::generate("bob"));
-        let announce = a.build_announce().unwrap();
-        let ingest = b.ingest_packet(announce.clone());
-        let ask = ingest
-            .outbox
-            .iter()
-            .find(|p| p.type_id == MessageType::RequestSync as u8)
-            .expect("a direct peer is asked to sync");
-        assert_eq!(ask.ttl, 0);
-        let sync = RequestSync::decode(&ask.payload).unwrap();
-        assert_eq!(sync.types, Some(witchat_protocol::request_sync::PUBLIC_MESSAGES));
-        let have = witchat_protocol::gcs::Membership::new(sync.p, sync.m, &sync.data);
-        assert!(have.might_contain(&witchat_protocol::gcs::packet_id(&announce)), "we hold alice's announce");
-    }
-
-    #[test]
-    fn relayed_announce_is_not_asked_to_sync() {
-        let a = MeshRouter::new(Identity::generate("alice"));
-        let mut b = MeshRouter::new(Identity::generate("bob"));
-        let mut announce = a.build_announce().unwrap();
-        announce.ttl = DEFAULT_TTL - 2;
-        let ingest = b.ingest_packet(announce);
-        assert!(ingest.outbox.iter().all(|p| p.type_id != MessageType::RequestSync as u8), "requests are one hop");
-    }
-}
+#[cfg(test)]
+#[path = "router_bounds_tests.rs"]
+mod bounds_tests;

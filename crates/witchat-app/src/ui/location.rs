@@ -18,6 +18,8 @@ use witchat_nostr::{cells_for, coverage, is_high_precision, is_valid_geohash, qu
 
 /// Reopening the sheet after this long takes a fresh fix.
 const REFIX_AFTER: Duration = Duration::from_secs(60);
+/// iOS `GeohashChannelLevel.building`.
+const BUILDING_PRECISION: usize = 8;
 
 #[derive(Debug, Clone)]
 pub(super) enum LocMsg {
@@ -38,6 +40,9 @@ pub(super) struct LocationState {
     pub open: bool,
     /// Cells around the last fix, narrowest first; memory only.
     located: Vec<(GeoLevel, String)>,
+    /// iOS's building cell (8 characters) around the last fix, which only
+    /// location notes use; memory only.
+    building: Option<String>,
     fixed_at: Option<Instant>,
     locating: bool,
     /// Windows region name and its iOS quick-join cell; looked up once.
@@ -52,6 +57,10 @@ pub(super) struct LocationState {
 }
 
 impl App {
+    pub(super) fn building_cell(&self) -> Option<String> {
+        self.location.building.clone()
+    }
+
     /// iOS tags a post `teleport` unless the cell is one of the located ones.
     pub(super) fn is_teleported(&self, cell: &str) -> bool {
         !self.location.located.iter().any(|(_, gh)| gh == cell)
@@ -81,6 +90,7 @@ impl App {
                 match result {
                     Ok((lat, lon)) => {
                         state.located = cells_for(lat, lon);
+                        state.building = Some(witchat_nostr::geo_level::encode_geohash(lat, lon, BUILDING_PRECISION));
                         state.fixed_at = Some(Instant::now());
                         tracing::info!("location: fix turned into geohashes");
                         if !self.social.location_enabled {
@@ -89,6 +99,7 @@ impl App {
                         }
                         self.resample();
                         self.send_presence_cells();
+                        self.sync_notes_feed();
                     }
                     Err(err) => {
                         tracing::warn!(%err, "location: no fix");
@@ -99,10 +110,12 @@ impl App {
             LocMsg::RemoveAccess => {
                 let state = &mut self.location;
                 state.located.clear();
+                state.building = None;
                 state.fixed_at = None;
                 state.error = None;
                 self.social.location_enabled = false;
                 self.save_social();
+                self.sync_notes_feed();
                 self.resample();
                 self.send_presence_cells();
                 tracing::info!("location: access removed");
@@ -208,7 +221,7 @@ impl App {
             items.push(wide_button(label, (!state.locating).then_some(LocMsg::Locate)));
         }
         if let Some(err) = &state.error {
-            let mut line = row![text(err.clone()).size(12).color(theme::WARN).width(Length::Fill)].spacing(8);
+            let mut line = row![text(err.clone()).size(12).color(theme::p().warn).width(Length::Fill)].spacing(8);
             if err == locate::DENIED {
                 line = line.push(small_button("open settings", LocMsg::OpenSettings));
             }
@@ -222,7 +235,7 @@ impl App {
             format!("#bluetooth • {bluetooth}"),
             "mesh",
             None,
-            theme::VERIFIED,
+            theme::p().verified,
         ));
         for (level, cell) in &state.located {
             items.push(self.channel_row(
@@ -230,7 +243,7 @@ impl App {
                 format!("#{cell} • {}", coverage(cell.len(), metric)),
                 cell,
                 Some(cell),
-                theme::GREEN,
+                theme::p().green,
             ));
         }
         if !state.located.is_empty() {
@@ -238,12 +251,14 @@ impl App {
         }
         if self.social.location_enabled || !state.located.is_empty() {
             items.push(
-                button(container(text("remove location access").size(12).color(theme::GRAY)).center_x(Length::Fill))
-                    .on_press(Message::Location(LocMsg::RemoveAccess))
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(theme::icon_button)
-                    .into(),
+                button(
+                    container(text("remove location access").size(12).color(theme::p().gray)).center_x(Length::Fill),
+                )
+                .on_press(Message::Location(LocMsg::RemoveAccess))
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(theme::icon_button)
+                .into(),
             );
         }
 
@@ -252,10 +267,10 @@ impl App {
 
         if let Some((name, cell)) = self.quick_join() {
             items.push(divider());
-            items.push(text("quick join").size(12).color(theme::GRAY).into());
+            items.push(text("quick join").size(12).color(theme::p().gray).into());
             let body = row![
-                text(name.to_string()).size(14).color(theme::GEO).width(Length::Fill),
-                text(format!("#{cell}")).size(12).color(theme::GRAY),
+                text(name.to_string()).size(14).color(theme::p().geo).width(Length::Fill),
+                text(format!("#{cell}")).size(12).color(theme::p().gray),
             ]
             .align_y(Alignment::Center);
             items.push(
@@ -271,14 +286,14 @@ impl App {
                     "the region channel where people from {name} tend to gather — the wide cell around the main population center, not your location. it's public and well-known, so assume it's watched: quick join saves typing a geohash; it doesn't hide you or bypass blocks."
                 ))
                 .size(11)
-                .color(theme::GRAY)
+                .color(theme::p().gray)
                 .into(),
             );
         }
 
         if !self.social.bookmarks.is_empty() {
             items.push(divider());
-            items.push(text("bookmarked").size(12).color(theme::GRAY).into());
+            items.push(text("bookmarked").size(12).color(theme::p().gray).into());
             for cell in &self.social.bookmarks {
                 let level = GeoLevel::for_length(cell.len());
                 items.push(self.channel_row(
@@ -286,13 +301,13 @@ impl App {
                     format!("{} • {}", level.name(), coverage(cell.len(), metric)),
                     cell,
                     Some(cell),
-                    theme::GEO,
+                    theme::p().geo,
                 ));
             }
         }
 
         let head = row![
-            text("#location channels").size(18).font(BOLD).color(theme::GREEN),
+            text("#location channels").size(18).font(BOLD).color(theme::p().green),
             Space::with_width(Length::Fill),
             button(text("DONE").size(12).font(BOLD))
                 .on_press(Message::Location(LocMsg::Close))
@@ -304,7 +319,8 @@ impl App {
             container(head).padding([10, 18]).width(Length::Fill).style(theme::header_bar),
             scrollable(container(column(items).spacing(8)).padding([12, 22]).max_width(640))
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(theme::scrollbar),
         ]
         .into()
     }
@@ -328,13 +344,13 @@ impl App {
         let selected = match &self.selected {
             Conversation::Mesh => target == "mesh",
             Conversation::Geo(cell) => cell == target,
-            Conversation::Dm(_) | Conversation::GeoDm { .. } => false,
+            Conversation::Dm(_) | Conversation::GeoDm { .. } | Conversation::Group(_) => false,
         };
         let mut head = row![text(title).size(14).color(color)].spacing(8);
         if selected {
-            head = head.push(text("✔").size(14).font(SYMBOL).color(theme::GREEN));
+            head = head.push(text("✔").size(14).font(SYMBOL).color(theme::p().green));
         }
-        let body = column![head, text(subtitle).size(12).color(theme::GRAY)].spacing(2);
+        let body = column![head, text(subtitle).size(12).color(theme::p().gray)].spacing(2);
         let mut line = row![button(body)
             .on_press(Message::Location(LocMsg::Join(target.to_string())))
             .padding([6, 10])
@@ -344,7 +360,7 @@ impl App {
         .align_y(Alignment::Center);
         if let Some(cell) = bookmark {
             let (glyph, tint) =
-                if self.social.bookmarks.contains(cell) { ("⚑", theme::GOLD) } else { ("⚐", theme::GRAY) };
+                if self.social.bookmarks.contains(cell) { ("⚑", theme::p().gold) } else { ("⚐", theme::p().gray) };
             line = line.push(
                 button(text(glyph).size(16).font(SYMBOL).color(tint))
                     .on_press(Message::Location(LocMsg::Bookmark(cell.to_string())))
@@ -359,7 +375,7 @@ impl App {
         let state = &self.location;
         let valid = is_valid_geohash(&state.teleport_draft);
         let mut col = column![row![
-            text("#").size(14).color(theme::GRAY),
+            text("#").size(14).color(theme::p().gray),
             text_input("geohash", &state.teleport_draft)
                 .on_input(|v| Message::Location(LocMsg::TeleportDraft(v)))
                 .on_submit(Message::Location(LocMsg::Teleport))
@@ -375,7 +391,7 @@ impl App {
         .align_y(Alignment::Center)]
         .spacing(4);
         if let Some(err) = &state.teleport_error {
-            col = col.push(text(err.clone()).size(12).color(theme::ALERT));
+            col = col.push(text(err.clone()).size(12).color(theme::p().alert));
         }
         col.into()
     }
@@ -391,18 +407,18 @@ fn people_title(label: &str, count: Option<usize>) -> String {
 }
 
 fn note(body: &str) -> Element<'_, Message> {
-    text(body).size(12).color(theme::GRAY).into()
+    text(body).size(12).color(theme::p().gray).into()
 }
 
 fn divider<'a>() -> Element<'a, Message> {
     container(Space::with_height(1))
         .width(Length::Fill)
-        .style(|_| container::Style::default().background(theme::DIVIDER))
+        .style(|_| container::Style::default().background(theme::p().divider))
         .into()
 }
 
 fn wide_button(label: &str, press: Option<LocMsg>) -> Element<'_, Message> {
-    button(container(text(label).size(12).color(theme::GREEN)).center_x(Length::Fill))
+    button(container(text(label).size(12).color(theme::p().green)).center_x(Length::Fill))
         .on_press_maybe(press.map(Message::Location))
         .padding([6, 10])
         .width(Length::Fill)

@@ -51,17 +51,14 @@ impl Announcement {
             for hop in neighbors.iter().take(MAX_ANNOUNCE_NEIGHBORS) {
                 packed.extend_from_slice(hop);
             }
-            if !packed.is_empty() && packed.len() % 8 == 0 {
+            if !packed.is_empty() {
                 push_tlv(&mut data, TLV_NEIGHBORS, &packed);
             }
         }
 
         if let Some(caps) = self.capabilities {
-            let bytes = caps.encode();
-            if bytes.len() > 255 {
-                return None;
-            }
-            push_tlv(&mut data, TLV_CAPABILITIES, &bytes);
+            // A u64 encodes to at most 8 bytes, so it always fits the TLV.
+            push_tlv(&mut data, TLV_CAPABILITIES, &caps.encode());
         }
 
         if let Some(cell) = &self.bridge_geohash {
@@ -131,3 +128,7 @@ fn push_tlv(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
     out.push(value.len() as u8);
     out.extend_from_slice(value);
 }
+
+#[cfg(test)]
+#[path = "announce_tests.rs"]
+mod tests;

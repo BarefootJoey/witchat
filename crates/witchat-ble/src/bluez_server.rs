@@ -187,8 +187,12 @@ mod server {
             };
             if new_phone {
                 info!(%from, mtu = request.mtu, "phone writing to our GATT server");
-                // Phones list us once they hear an announce; this asks for one now.
-                let _ = self.ctx.events.send(BleEvent::Connected { name: from.clone(), id: from.clone() });
+                // A write names the phone. It is a link we can answer on only
+                // while the shared notify session is up.
+                let shared_up = self.ctx.links.try_lock().ok().is_some_and(|links| links.contains_key(SHARED_LINK));
+                if shared_up {
+                    let _ = self.ctx.events.send(BleEvent::Connected { name: from.clone(), id: from.clone() });
+                }
             }
             let frames = {
                 let mut map = self.assemblers.lock().unwrap_or_else(|p| p.into_inner());
@@ -205,7 +209,7 @@ mod server {
         async fn serve(&self, mut notifier: CharacteristicNotifier) {
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(LINK_QUEUE);
             let limit = Arc::new(LinkLimit::shared(self.payload.clone()));
-            self.ctx.links.lock().await.insert(SHARED_LINK.into(), Link::new(tx, limit));
+            self.ctx.links.lock().await.insert(SHARED_LINK.into(), Link::new(tx.clone(), limit));
             info!("phone subscribed to our GATT server");
             let _ = self.ctx.events.send(BleEvent::Connected { name: SHARED_LINK.into(), id: SHARED_LINK.into() });
             let stopped = notifier.stopped();
@@ -224,6 +228,12 @@ mod server {
                         }
                     }
                 }
+            }
+            // A newer subscribe replaces this sender. Only the session that
+            // still owns it may tear the link down.
+            let still_ours = self.ctx.links.lock().await.get(SHARED_LINK).is_some_and(|link| link.same_sender(&tx));
+            if !still_ours {
+                return;
             }
             self.ctx.links.lock().await.remove(SHARED_LINK);
             self.mtus.lock().unwrap_or_else(|p| p.into_inner()).clear();

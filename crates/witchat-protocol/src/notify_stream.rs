@@ -13,18 +13,25 @@ use std::time::{Duration, Instant};
 const HARD_CAP: usize = 8 * 1024 * 1024;
 const STALL_RESET: Duration = Duration::from_millis(500);
 const LENGTH_OFFSET: usize = 12;
+const MIN_PREFIX: usize = V1_HEADER_SIZE + SENDER_ID_SIZE;
 
 #[derive(Debug, Default)]
 pub struct NotificationStreamAssembler {
     buffer: Vec<u8>,
+    /// When the partial frame at the front started waiting. Its length is
+    /// fixed once known (the header bytes never change), and completing or
+    /// resetting the frame clears this, so no expected length is kept.
     pending_started: Option<Instant>,
-    pending_expected: usize,
 }
 
 #[derive(Debug, Default)]
 pub struct AssembleResult {
     pub frames: Vec<Vec<u8>>,
     pub dropped_prefixes: Vec<u8>,
+    /// Whole frames skipped because they can never decode, with the bytes
+    /// after them kept.
+    pub dropped_frames: usize,
+    /// The whole buffer was discarded.
     pub reset: bool,
 }
 
@@ -35,8 +42,7 @@ impl NotificationStreamAssembler {
 
     fn reset_state(&mut self) {
         self.buffer.clear();
-        self.pending_started = None;
-        self.pending_expected = 0;
+        self.clear_pending();
     }
 
     fn discard_leading_padding(&mut self) -> bool {
@@ -55,200 +61,148 @@ impl NotificationStreamAssembler {
             return false;
         }
         self.buffer.drain(..padding_length);
-        self.pending_started = None;
-        self.pending_expected = 0;
+        self.clear_pending();
         true
     }
 
     pub fn append(&mut self, chunk: &[u8]) -> AssembleResult {
+        self.append_at(chunk, Instant::now())
+    }
+
+    /// `append` with the clock passed in, so the stall reset is testable.
+    fn append_at(&mut self, chunk: &[u8], now: Instant) -> AssembleResult {
+        let mut out = AssembleResult::default();
         if chunk.is_empty() {
-            return AssembleResult::default();
+            return out;
         }
         self.buffer.extend_from_slice(chunk);
-
-        let mut frames = Vec::new();
-        let mut dropped = Vec::new();
-        let mut did_reset = false;
-        let min_prefix = V1_HEADER_SIZE + SENDER_ID_SIZE;
-
         if self.buffer.len() > HARD_CAP {
             self.reset_state();
-            return AssembleResult { reset: true, ..AssembleResult::default() };
+            out.reset = true;
+            return out;
         }
 
-        while self.buffer.len() >= min_prefix {
-            let version = self.buffer[0];
+        while self.buffer.len() >= MIN_PREFIX {
+            let Some(&version) = self.buffer.first() else { break };
             if version != 1 && version != 2 {
-                if self.discard_leading_padding() {
-                    continue;
+                if !self.discard_leading_padding() {
+                    out.dropped_prefixes.push(self.buffer.remove(0));
+                    self.clear_pending();
                 }
-                dropped.push(self.buffer.remove(0));
-                self.pending_started = None;
-                self.pending_expected = 0;
                 continue;
             }
-            let header_size = match version {
-                1 => V1_HEADER_SIZE,
-                2 => V2_HEADER_SIZE,
-                _ => {
-                    dropped.push(self.buffer.remove(0));
-                    self.pending_started = None;
-                    self.pending_expected = 0;
-                    continue;
-                }
-            };
-            let frame_prefix = header_size + SENDER_ID_SIZE;
-            if self.buffer.len() < frame_prefix {
-                break;
-            }
-            if FLAGS_OFFSET >= self.buffer.len() {
-                break;
-            }
-            let flags = self.buffer[FLAGS_OFFSET];
-            let has_recipient = flags & FLAG_HAS_RECIPIENT != 0;
-            let has_signature = flags & FLAG_HAS_SIGNATURE != 0;
-            let is_compressed = flags & FLAG_IS_COMPRESSED != 0;
-            let has_route = version >= 2 && flags & FLAG_HAS_ROUTE != 0;
-
-            let payload_length = if version == 2 {
-                if self.buffer.len() < LENGTH_OFFSET + 4 {
-                    break;
-                }
-                u32::from_be_bytes([
-                    self.buffer[LENGTH_OFFSET],
-                    self.buffer[LENGTH_OFFSET + 1],
-                    self.buffer[LENGTH_OFFSET + 2],
-                    self.buffer[LENGTH_OFFSET + 3],
-                ]) as usize
-            } else {
-                if self.buffer.len() < LENGTH_OFFSET + 2 {
-                    break;
-                }
-                u16::from_be_bytes([self.buffer[LENGTH_OFFSET], self.buffer[LENGTH_OFFSET + 1]]) as usize
-            };
-
-            let mut frame_length = frame_prefix + payload_length;
-            if has_recipient {
-                frame_length += RECIPIENT_ID_SIZE;
-            }
-            if has_signature {
-                frame_length += SIGNATURE_SIZE;
-            }
-            if has_route {
-                let route_count_offset = frame_prefix + if has_recipient { RECIPIENT_ID_SIZE } else { 0 };
-                if self.buffer.len() <= route_count_offset {
-                    break;
-                }
-                let route_count = self.buffer[route_count_offset] as usize;
-                frame_length += 1 + route_count * SENDER_ID_SIZE;
-            }
-
-            if is_compressed {
-                let raw_len_bytes = if version == 2 { 4 } else { 2 };
-                if payload_length < raw_len_bytes {
+            let (frame_length, valid) = match scan(&self.buffer, version) {
+                Scan::NeedMore => break,
+                Scan::Corrupt => {
                     self.reset_state();
-                    did_reset = true;
+                    out.reset = true;
                     break;
                 }
-            }
-
-            if frame_length == 0 || frame_length > HARD_CAP {
-                self.reset_state();
-                did_reset = true;
-                break;
-            }
-
+                Scan::Frame(len) => (len, true),
+                Scan::Invalid(len) => (len, false),
+            };
             if self.buffer.len() < frame_length {
-                if self.pending_started.is_none() || self.pending_expected != frame_length {
-                    self.pending_started = Some(Instant::now());
-                    self.pending_expected = frame_length;
-                } else if let Some(started) = self.pending_started {
-                    if started.elapsed() >= STALL_RESET {
-                        self.reset_state();
-                        did_reset = true;
-                    }
-                }
+                out.reset = self.note_partial(now);
                 break;
             }
-
-            self.pending_started = None;
-            self.pending_expected = 0;
-            frames.push(self.buffer[..frame_length].to_vec());
-            self.buffer.drain(..frame_length);
+            self.clear_pending();
+            let frame: Vec<u8> = self.buffer.drain(..frame_length).collect();
+            if valid {
+                out.frames.push(frame);
+            } else {
+                out.dropped_frames += 1;
+            }
             let _ = self.discard_leading_padding();
         }
 
-        if self.discard_leading_padding() {
-            return AssembleResult { frames, dropped_prefixes: dropped, reset: did_reset };
-        }
-
-        if !self.buffer.is_empty() && self.buffer.iter().all(|b| *b == 0) {
+        if !self.discard_leading_padding() && !self.buffer.is_empty() && self.buffer.iter().all(|b| *b == 0) {
             self.reset_state();
         }
-
-        AssembleResult { frames, dropped_prefixes: dropped, reset: did_reset }
+        out
     }
+
+    fn clear_pending(&mut self) {
+        self.pending_started = None;
+    }
+
+    /// Starts the stall timer for the partial frame at the front, or resets
+    /// the stream when it has waited `STALL_RESET`. Returns whether it reset.
+    fn note_partial(&mut self, now: Instant) -> bool {
+        match self.pending_started {
+            Some(started) => {
+                if now.saturating_duration_since(started) >= STALL_RESET {
+                    self.reset_state();
+                    return true;
+                }
+            }
+            None => self.pending_started = Some(now),
+        }
+        false
+    }
+}
+
+enum Scan {
+    /// The header is not all here yet.
+    NeedMore,
+    /// The header can never start a valid frame.
+    Corrupt,
+    /// The whole frame is this many bytes.
+    Frame(usize),
+    /// A frame of this many bytes that can never decode. Its end is as
+    /// certain as a valid frame's, so only it is skipped (issue #14;
+    /// iOS resets the whole stream here and loses the frames after it).
+    Invalid(usize),
+}
+
+/// Reads the frame length from the header at the start of `buf`, whose
+/// first byte is version 1 or 2.
+fn scan(buf: &[u8], version: u8) -> Scan {
+    let (header_size, length_bytes) = if version == 2 { (V2_HEADER_SIZE, 4) } else { (V1_HEADER_SIZE, 2) };
+    let frame_prefix = header_size + SENDER_ID_SIZE;
+    if buf.len() < frame_prefix {
+        return Scan::NeedMore;
+    }
+    let Some(&flags) = buf.get(FLAGS_OFFSET) else {
+        return Scan::NeedMore;
+    };
+    let length_field = buf.get(LENGTH_OFFSET..LENGTH_OFFSET + length_bytes);
+    let payload_length = if version == 2 {
+        length_field.and_then(|b| <[u8; 4]>::try_from(b).ok()).map(|b| u32::from_be_bytes(b) as usize)
+    } else {
+        length_field.and_then(|b| <[u8; 2]>::try_from(b).ok()).map(|b| usize::from(u16::from_be_bytes(b)))
+    };
+    let Some(payload_length) = payload_length else {
+        return Scan::NeedMore;
+    };
+    let has_recipient = flags & FLAG_HAS_RECIPIENT != 0;
+
+    let mut overhead = frame_prefix;
+    if has_recipient {
+        overhead += RECIPIENT_ID_SIZE;
+    }
+    if flags & FLAG_HAS_SIGNATURE != 0 {
+        overhead += SIGNATURE_SIZE;
+    }
+    if version >= 2 && flags & FLAG_HAS_ROUTE != 0 {
+        let route_count_offset = frame_prefix + if has_recipient { RECIPIENT_ID_SIZE } else { 0 };
+        let Some(&route_count) = buf.get(route_count_offset) else {
+            return Scan::NeedMore;
+        };
+        overhead += 1 + usize::from(route_count) * SENDER_ID_SIZE;
+    }
+
+    // Saturating: a v2 length near u32::MAX must not wrap on 32-bit targets.
+    let frame_length = overhead.saturating_add(payload_length);
+    if frame_length > HARD_CAP {
+        return Scan::Corrupt;
+    }
+    // Too short to hold the compressed payload's original-size field.
+    if flags & FLAG_IS_COMPRESSED != 0 && payload_length < length_bytes {
+        return Scan::Invalid(frame_length);
+    }
+    Scan::Frame(frame_length)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::message_type::MessageType;
-    use crate::packet::Packet;
-
-    fn sample() -> Vec<u8> {
-        let pkt = Packet::new(
-            MessageType::Message as u8,
-            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77],
-            vec![0xDE, 0xAD, 0xBE, 0xEF],
-        );
-        pkt.encode(false).expect("encode")
-    }
-
-    #[test]
-    fn assembles_single_frame_across_20_byte_chunks() {
-        let frame = sample();
-        let mut asm = NotificationStreamAssembler::new();
-        let split = 20.min(frame.len() / 2).max(1);
-        let first = asm.append(&frame[..split]);
-        assert!(first.frames.is_empty());
-        let second = asm.append(&frame[split..]);
-        assert_eq!(second.frames.len(), 1);
-        assert_eq!(second.frames[0], frame);
-        assert!(Packet::decode(&second.frames[0]).is_some());
-    }
-
-    #[test]
-    fn whole_frame_in_one_chunk() {
-        let frame = sample();
-        let mut asm = NotificationStreamAssembler::new();
-        let result = asm.append(&frame);
-        assert_eq!(result.frames.len(), 1);
-        assert_eq!(result.frames[0], frame);
-    }
-
-    #[test]
-    fn discards_pkcs7_padding_between_frames() {
-        let a = Packet::new(MessageType::Message as u8, [1; 8], vec![1, 2, 3]);
-        let b = Packet::new(MessageType::Message as u8, [2; 8], vec![4, 5, 6]);
-        let padded_a = a.encode(true).unwrap();
-        let padded_b = b.encode(true).unwrap();
-        let mut asm = NotificationStreamAssembler::new();
-        assert_eq!(asm.append(&padded_a).frames.len(), 1);
-        let second = asm.append(&padded_b);
-        assert_eq!(second.frames.len(), 1);
-        let decoded = Packet::decode(&second.frames[0]).unwrap();
-        assert_eq!(decoded.payload, vec![4, 5, 6]);
-    }
-
-    #[test]
-    fn drops_invalid_prefix_byte() {
-        let frame = sample();
-        let mut noisy = vec![0x00];
-        noisy.extend_from_slice(&frame);
-        let mut asm = NotificationStreamAssembler::new();
-        let result = asm.append(&noisy);
-        assert_eq!(result.dropped_prefixes, vec![0x00]);
-        assert_eq!(result.frames.len(), 1);
-    }
-}
+#[path = "notify_stream_tests.rs"]
+mod tests;

@@ -90,13 +90,7 @@ impl Ledger {
 }
 
 fn save(path: &Path, entries: &[(String, u64)]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string(entries)?)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::private_file::replace(path, &serde_json::to_vec(entries)?)
 }
 
 fn unix_now() -> u64 {

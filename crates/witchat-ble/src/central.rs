@@ -1,6 +1,7 @@
 use crate::backoff::{AttachBackoff, SILENT_COOLDOWN};
 use crate::denials::{self, DenialWatch};
 use crate::gatt_probe::{self, Probe};
+use crate::leftover::{self, LeftoverWatch};
 use crate::link_limit::LinkLimit;
 use crate::report::{LinkEntry, RadioReport, ScanEntry};
 use crate::scan_error::{
@@ -158,6 +159,11 @@ impl Link {
         Self { tx, limit, since: Instant::now(), heard: None, peripheral: None, frames_out: 0, bytes_out: 0 }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn same_sender(&self, tx: &tokio::sync::mpsc::Sender<Vec<u8>>) -> bool {
+        self.tx.same_channel(tx)
+    }
+
     fn outbound(
         tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         limit: Arc<LinkLimit>,
@@ -226,6 +232,8 @@ pub struct BleCentral {
     stalls: Mutex<DenialWatch>,
     /// Phones that timed out on a connection Windows already held.
     jammed: Mutex<DenialWatch>,
+    /// Phones the last exit left held, for [`crate::leftover::HINT`].
+    leftovers: Mutex<LeftoverWatch>,
     scan_alive: AtomicBool,
     low_power: AtomicBool,
     /// Set by [`Self::shutdown`]: no more scanning or attaching.
@@ -265,6 +273,7 @@ impl BleCentral {
             denials: Mutex::new(DenialWatch::default()),
             stalls: Mutex::new(DenialWatch::needing(STALLED_PHONES)),
             jammed: Mutex::new(DenialWatch::needing(1)),
+            leftovers: Mutex::new(LeftoverWatch::default()),
             scan_alive: AtomicBool::new(false),
             low_power: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -684,8 +693,17 @@ impl BleCentral {
                 self.backoff.lock().await.hold(&id, now, SILENT_COOLDOWN);
                 info!(%id, quiet_s = quiet.as_secs(), "BLE link went silent; dropping it");
             }
+            if self.leftovers.lock().await.went_silent(&id, now) {
+                warn!(%id, "a phone the last run left connected went silent; offering a reset");
+                let _ = self.events.send(BleEvent::NeedsReset(leftover::HINT.into()));
+            }
             let _ = self.events.send(BleEvent::Disconnected(id));
         }
+    }
+
+    /// Watch the phones the last exit left held (see [`crate::leftover`]).
+    pub async fn watch_leftovers(&self, phones: &[String]) {
+        self.leftovers.lock().await.arm(phones, Instant::now());
     }
 
     /// Drop an outbound link that duplicates a newer one to the same peer

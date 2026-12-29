@@ -1,4 +1,4 @@
-use super::redact::{line, mask_device, short_id};
+use super::redact::mask_device;
 use super::*;
 use witchat_ble::{LinkEntry, ScanEntry};
 
@@ -51,7 +51,7 @@ fn snapshot() -> Snapshot {
             verified: true,
             session: "secured",
             seen: Duration::from_secs(3),
-            caps: vec!["media".into()],
+            caps: witchat_protocol::PeerCapabilities { raw: witchat_protocol::PeerCapabilities::PRIVATE_MEDIA },
         }],
         mesh,
         sent,
@@ -109,27 +109,53 @@ fn health_delta_counts_since_last_call() {
 }
 
 #[test]
-fn live_report_holds_no_names_or_full_ids() {
-    let text = report::live(&snapshot());
-    assert!(!text.contains("alice"), "nicknames stay out of reports");
-    assert!(!text.contains("8899aabbccddeeff"));
-    assert!(!text.contains("AA:BB:CC:DD"));
-    assert!(text.contains("8899…"));
-    assert!(text.contains("…EE:FF"));
-    assert!(text.contains("write 512"));
+fn live_report_uses_consistent_numbers_without_exporting_identifiers_or_free_text() {
+    let mut snap = snapshot();
+    snap.link_peers.insert(snap.radio.links[0].id.clone(), snap.peers[0].id.clone());
+    snap.radio.bitchat[0].name = Some("private device".into());
+    snap.role = "private radio error".into();
+    let mut other = snap.peers[0].clone();
+    other.id = "8899ccddeeffaabb".into();
+    snap.peers.push(other);
+    let mut relays = witchat_nostr::relay_health::Registry::default();
+    relays.failed("wss://private.example", "private message\nsecond line", Instant::now());
+    snap.relays = relays.snapshot();
+    let text = report::live(&snap);
+    for excluded in [
+        "alice",
+        "8899…",
+        "8899aabbccddeeff",
+        "8899ccddeeffaabb",
+        "AA:BB",
+        "EE:FF",
+        "Intel",
+        "private.example",
+        "private message\n",
+        "second line",
+        "private device",
+        "private radio",
+        "recent warnings",
+    ] {
+        assert!(!text.contains(excluded), "report includes {excluded}");
+    }
+    for included in [
+        "link 1  peer 1",
+        "seen 1  rssi -61",
+        "peer 1  direct",
+        "peer 2  direct",
+        "write 512",
+        "caps media",
+        "failing  ok 0  failed 1",
+    ] {
+        assert!(text.contains(included), "report missing {included}");
+    }
 }
 
 #[test]
-fn redacts_ids_keys_addresses_and_npubs() {
-    assert_eq!(short_id("0a1b2c3d4e5f6071"), "0a1b…");
+fn local_debug_logs_shorten_device_ids() {
     assert_eq!(mask_device("in:AA:BB:CC:DD:EE:FF"), "in:…EE:FF");
     assert_eq!(mask_device("BluetoothLE#BluetoothLE00:11-aa:bb:cc:dd:ee:ff"), "…ee:ff");
     assert_eq!(mask_device("123456789abc"), "…9abc");
-    let raw = "WARN witchat_core: noise decrypt failed peer=0a1b2c3d4e5f6071 from AA:BB:CC:DD:EE:FF key npub1qqqqxyz, rssi -60";
-    assert_eq!(line(raw), "WARN witchat_core: noise decrypt failed peer=0a1b… from …EE:FF key npub1…, rssi -60");
-    assert_eq!(line("timestamp 2026-10-18T01:02:03Z ok"), "timestamp 2026-10-18T01:02:03Z ok");
-    assert_eq!(line("word deadbeefcafe0011 inside"), "word dead… inside");
-    assert_eq!(line("ünïcode ✓ fine"), "ünïcode ✓ fine");
 }
 
 #[test]

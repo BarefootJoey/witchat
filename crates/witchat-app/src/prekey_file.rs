@@ -6,7 +6,7 @@
 use crate::{app_dirs, key_protect};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use witchat_core::prekeys::bundles::{BundleStore, StoredBundle};
 use witchat_core::prekeys::local::LocalPrekeys;
 use witchat_core::router::MeshRouter;
@@ -72,15 +72,9 @@ impl PrekeyFile {
     }
 }
 
-fn write(path: &PathBuf, saved: &Saved) -> anyhow::Result<()> {
+fn write(path: &Path, saved: &Saved) -> anyhow::Result<()> {
     let sealed = key_protect::protect(&serde_json::to_vec(saved)?)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("sealed.tmp");
-    fs::write(&tmp, sealed)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::private_file::replace(path, &sealed)
 }
 
 #[cfg(test)]

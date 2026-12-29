@@ -1,6 +1,6 @@
 use witchat_crypto::{
     collision_display_name, generate_default_nickname, is_placeholder_nickname, migrate_legacy_nickname, sign_packet,
-    verify_packet, Identity, NoiseRole, NoiseSession, DEFAULT_NICK_PREFIX,
+    verify_packet, verify_packet_with, Identity, NoiseRole, NoiseSession, DEFAULT_NICK_PREFIX,
 };
 use witchat_protocol::{MessageType, Packet};
 
@@ -53,6 +53,40 @@ fn packet_signature_roundtrip() {
     let mut packet = Packet::new(MessageType::Announce as u8, id.sender_id(), b"hello".to_vec());
     assert!(sign_packet(&mut packet, id.signing_key()));
     assert!(verify_packet(&packet, &id.verifying_key()));
+}
+
+#[test]
+fn verify_packet_with_refuses_wrong_short_and_missing() {
+    let (id, other) = (Identity::generate("sig"), Identity::generate("other"));
+    let mut packet = Packet::new(MessageType::Announce as u8, id.sender_id(), b"hello".to_vec());
+    assert!(sign_packet(&mut packet, id.signing_key()));
+    let key = id.signing_public();
+    assert!(verify_packet_with(&packet, &key));
+    assert!(!verify_packet_with(&packet, &other.signing_public()), "someone else's key");
+    assert!(!verify_packet_with(&packet, &key[..31]), "a short key");
+    assert!(!verify_packet_with(&packet, &[key.as_slice(), &[0]].concat()), "a long key");
+    packet.signature = None;
+    assert!(!verify_packet_with(&packet, &key), "no signature at all");
+}
+
+#[test]
+fn stored_identity_rejects_either_key_at_the_wrong_length() {
+    let json =
+        |noise: &str, sign: &str| format!(r#"{{"nickname":"n","noise_secret":"{noise}","signing_secret":"{sign}"}}"#);
+    let (good, short) = ("11".repeat(32), "11".repeat(31));
+    assert!(Identity::from_stored(&json(&good, &good)).is_ok());
+    assert!(Identity::from_stored(&json(&short, &good)).is_err(), "noise key short");
+    assert!(Identity::from_stored(&json(&good, &short)).is_err(), "signing key short");
+}
+
+#[test]
+fn sender_id_is_the_peer_id_and_nicknames_change() {
+    let (mut a, b) = (Identity::generate("a"), Identity::generate("b"));
+    let hex: String = a.sender_id().iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hex, a.peer_id().hex);
+    assert_ne!(a.sender_id(), b.sender_id());
+    a.set_nickname("renamed");
+    assert_eq!(a.nickname, "renamed");
 }
 
 #[test]

@@ -43,18 +43,31 @@ impl MeshRouter {
         self.prekeys.local = Some(local);
     }
 
-    /// What we advertise: the static set, plus prekeys when we publish them.
+    /// What we advertise: the static set, plus prekeys when we publish them
+    /// and groups when their keys can be kept (both need an OS keystore).
     pub(crate) fn local_capabilities(&self) -> PeerCapabilities {
         let mut caps = PeerCapabilities::local();
         if self.prekeys.local.is_some() {
             caps.raw |= PeerCapabilities::PREKEYS;
+        }
+        if self.groups_enabled() {
+            caps.raw |= PeerCapabilities::GROUPS;
+        }
+        if self.carrier.gateway {
+            caps.raw |= PeerCapabilities::GATEWAY;
+        }
+        if self.carrier.bridge.is_some() {
+            caps.raw |= PeerCapabilities::BRIDGE;
         }
         caps
     }
 
     /// Our signed bundle, at most hourly unless `force`.
     pub fn build_prekey_bundle(&mut self, force: bool) -> Option<Packet> {
-        let now = Instant::now();
+        self.build_prekey_bundle_at(force, Instant::now())
+    }
+
+    fn build_prekey_bundle_at(&mut self, force: bool, now: Instant) -> Option<Packet> {
         if !force && self.prekeys.last_sent.is_some_and(|t| now.duration_since(t) < REBROADCAST) {
             return None;
         }
@@ -75,8 +88,10 @@ impl MeshRouter {
         Some(packet)
     }
 
+    /// Relayed only once both signatures verify (iOS `handlePrekeyBundle`
+    /// gates the relay step), so we never spread a bundle we could not
+    /// attribute. One parked for its owner's announce is not relayed.
     pub(crate) fn handle_prekey_bundle(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
-        out.relay = self.maybe_relay(packet);
         let Some(bundle) = PrekeyBundle::decode(&packet.payload) else {
             self.drop_packet("prekey bundle undecodable");
             return;
@@ -89,7 +104,11 @@ impl MeshRouter {
             return;
         }
         match self.bound_signing_key(sender, &bundle.noise_static) {
-            Some(key) => self.ingest_bundle(&bundle, packet, &key),
+            Some(key) => {
+                if self.ingest_bundle(&bundle, packet, &key) {
+                    out.relay = self.maybe_relay(packet);
+                }
+            }
             None if self.prekeys.pending.contains_key(&sender.hex) || self.prekeys.pending.len() < PENDING_CAP => {
                 tracing::debug!(owner = %sender.hex, "prekeys: bundle waits for a verified announce");
                 self.prekeys.pending.insert(sender.hex.clone(), packet.clone());
@@ -99,6 +118,8 @@ impl MeshRouter {
     }
 
     /// A verified announce from `owner` landed; retry its waiting bundle.
+    /// Like iOS `drainPendingPrekeyBundles`, it enters the cache and gossip
+    /// but is not relayed: sync spreads it from here.
     pub(crate) fn drain_prekey_bundle(&mut self, owner: &PeerId) {
         let Some(packet) = self.prekeys.pending.remove(&owner.hex) else { return };
         let Some(bundle) = PrekeyBundle::decode(&packet.payload) else { return };
@@ -115,13 +136,14 @@ impl MeshRouter {
 
     /// Both the bundle and the packet (which covers sender and timestamp)
     /// must verify, so a bundle cannot be replayed under a new timestamp.
-    fn ingest_bundle(&mut self, bundle: &PrekeyBundle, packet: &Packet, signing_key: &[u8]) {
+    /// True when both verified, whether or not the cache took it.
+    fn ingest_bundle(&mut self, bundle: &PrekeyBundle, packet: &Packet, signing_key: &[u8]) -> bool {
         if !prekey::verify_bundle(bundle, signing_key) || !verify_packet_with(packet, signing_key) {
             self.drop_packet("prekey bundle bad signature");
-            return;
+            return false;
         }
         let now = now_millis();
-        if self.prekeys.bundles.ingest(bundle, now) {
+        if self.prekeys.bundles.ingest(bundle, signing_key, now) {
             tracing::debug!(
                 owner = %PeerId::from_noise_public_key(&bundle.noise_static).hex,
                 keys = bundle.prekeys.len(),
@@ -129,6 +151,7 @@ impl MeshRouter {
             );
         }
         self.gossip.seen(packet, now);
+        true
     }
 
     /// The prekey to seal `message_id` for `recipient` with. A peer we see
@@ -172,3 +195,6 @@ impl MeshRouter {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bounds_tests;

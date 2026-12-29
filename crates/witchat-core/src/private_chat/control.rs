@@ -14,8 +14,12 @@ const UNFAVORITED: &str = "[UNFAVORITED]";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FavoriteNotice {
     pub favorite: bool,
-    /// Sender's Nostr key (`npub1…`), so DMs can continue over relays.
+    /// The npub the sender names (`parts[1]`), unverified: over the mesh it
+    /// counts only with the signed binding in `text` (iOS `FriendInvite`,
+    /// upstream #1936), over Nostr only when it is the authenticated sender.
     pub npub: Option<String>,
+    /// The whole notice, which may carry that binding.
+    pub text: String,
 }
 
 /// Parses `[FAVORITED]` / `[UNFAVORITED]`, optionally followed by
@@ -27,8 +31,15 @@ pub fn parse_favorite_notice(content: &str) -> Option<FavoriteNotice> {
         let rest = content.strip_prefix(UNFAVORITED)?;
         (false, rest)
     };
-    let npub = rest.strip_prefix(':').map(str::trim).filter(|n| n.starts_with("npub1")).map(str::to_string);
-    Some(FavoriteNotice { favorite, npub })
+    // A signed notice appends `:<noise>:<signing>:<sig>`; the npub is the
+    // first field, as 1.x readers take it.
+    let npub = rest
+        .strip_prefix(':')
+        .and_then(|r| r.split(':').next())
+        .map(str::trim)
+        .filter(|n| n.starts_with("npub1"))
+        .map(str::to_string);
+    Some(FavoriteNotice { favorite, npub, text: content.to_string() })
 }
 
 pub fn favorite_notice_text(favorite: bool, npub: Option<&str>) -> String {
@@ -40,10 +51,11 @@ pub fn favorite_notice_text(favorite: bool, npub: Option<&str>) -> String {
 }
 
 impl MeshRouter {
-    /// Tell a peer we (un)favorited them, with our Nostr key so a mutual
-    /// favorite can keep chatting over the internet when out of range.
-    pub fn send_favorite(&mut self, peer: &PeerId, favorite: bool, npub: Option<&str>) -> Result<PrivateSend, String> {
-        self.send_private(peer, &favorite_notice_text(favorite, npub))
+    /// Tell a peer we (un)favorited them. `text` is the notice, signed by
+    /// the caller when it carries our Nostr key, so a mutual favorite can
+    /// keep chatting over the internet when out of range.
+    pub fn send_favorite(&mut self, peer: &PeerId, text: &str) -> Result<PrivateSend, String> {
+        self.send_private(peer, text)
     }
 
     /// Our fingerprint, to read out or compare with a phone's verify screen.
@@ -76,11 +88,8 @@ impl MeshRouter {
             tracing::debug!(peer = %sender.hex, "noise: malformed peer state");
             return;
         };
-        let matches = self
-            .peers
-            .get(sender)
-            .map(|p| p.signing_public_key.as_slice() == state.signing_public_key)
-            .unwrap_or(false);
+        let announced = self.peers.get(sender).map(|p| p.signing_public_key.as_slice());
+        let matches = !contradicts_announce(announced, &state.signing_public_key);
         let media = state.capabilities.contains(PeerCapabilities::PRIVATE_MEDIA);
         if media {
             self.dm.media_capable.insert(sender.hex.clone());
@@ -93,6 +102,14 @@ impl MeshRouter {
             tracing::warn!(peer = %sender.hex, "noise: session signing key differs from announce");
         }
         out.events.push(MeshEvent::PeerAuthenticated(sender.clone(), matches));
+        self.bind_session_key(sender, &state.signing_public_key, out);
+        // The session proves which signing key this Noise key uses: a bundle
+        // verified under any other is not the owner's (iOS purges it here).
+        if let Some(noise_key) = self.sessions.get(sender).and_then(|s| s.remote_static()) {
+            if self.prekeys.bundles.invalidate(&noise_key, &state.signing_public_key) {
+                tracing::info!(peer = %sender.hex, "prekeys: dropped a bundle signed by another key");
+            }
+        }
         // iOS sends encrypted media only after our state arrives on this exact
         // session and gives up after a timeout. Ours went out at session
         // start, but a busy or dropped link can lose it, so repeat it once.
@@ -123,3 +140,16 @@ impl MeshRouter {
         }
     }
 }
+
+/// The session's signing key contradicts the announce only when an announce
+/// gave a key and it differs. A session can finish before the peer's
+/// announce reaches us, or the announce can carry no key; iOS binds the
+/// session key either way (`applyAuthenticatedPeerState`), so neither is a
+/// mismatch.
+fn contradicts_announce(announced: Option<&[u8]>, session_key: &[u8]) -> bool {
+    announced.is_some_and(|key| !key.is_empty() && key != session_key)
+}
+
+#[cfg(test)]
+#[path = "control_tests.rs"]
+mod tests;

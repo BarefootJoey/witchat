@@ -33,8 +33,11 @@ body:
       options:
         - The phone never appears in witchat
         - witchat never appears on the phone
-        - Public #mesh messages
+        - "Public #mesh messages"
         - Private messages or handshake
+        - Groups
+        - Mesh notices (📌)
+        - Live push-to-talk
         - Delivery or read receipts
         - Images, voice notes or files
         - Verification (QR)

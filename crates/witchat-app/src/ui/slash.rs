@@ -33,7 +33,7 @@ pub(super) struct SlashCommand {
 
 pub(super) const COMMANDS: &[SlashCommand] = &[
     cmd("/msg", "<nick> <text>", "private message someone nearby", Scope::Anywhere),
-    cmd("/send", "<path>", "send a photo, voice note or PDF (max 1 MiB)", Scope::MeshOrDm),
+    cmd("/send", "<path>", "send a photo (shrunk as phones do), voice note or PDF (max 1 MiB)", Scope::MeshOrDm),
     cmd("/sendvisible", "<path>", "send unencrypted to a peer without private media", Scope::Dm),
     cmd("/fav", "<nick>", "favorite: reach them over Nostr when out of range", Scope::Anywhere),
     cmd("/unfav", "<nick>", "remove a favorite", Scope::Anywhere),
@@ -43,11 +43,18 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
     cmd("/nick", "<name>", "change your nickname", Scope::Anywhere),
     cmd("/geo", "<geohash>", "join a location channel", Scope::Anywhere),
     cmd("/leave", "", "leave this location channel", Scope::Geo),
+    cmd(
+        "/group",
+        "create|invite|remove|leave|list",
+        "private groups; invite, remove, leave in the open one",
+        Scope::Anywhere,
+    ),
     cmd("/block", "[nick]", "hide a peer and refuse their files", Scope::Anywhere),
     cmd("/unblock", "[nick]", "undo /block", Scope::Anywhere),
     cmd("/clear", "", "clear this conversation", Scope::Anywhere),
     cmd("/history", "[on|off]", "keep #mesh and location lines across restarts", Scope::Anywhere),
     cmd("/who", "", "announce yourself and refresh who is nearby", Scope::Anywhere),
+    cmd("/nearby", "", "keep your #mesh lines off the bridge, or bridge them again", Scope::MeshOrDm),
     cmd("/ping", "<nick>", "measure the round trip to a mesh peer", Scope::MeshOrDm),
     cmd("/trace", "<nick>", "estimated mesh path to a peer", Scope::MeshOrDm),
     cmd("/help", "", "list commands", Scope::Anywhere),
@@ -88,7 +95,7 @@ pub(super) fn help_text() -> String {
         .map(|c| if c.args.is_empty() { c.name.to_string() } else { format!("{} {}", c.name, c.args) })
         .collect();
     format!(
-        "{} · type / for suggestions (Tab completes) · + or drag a file in to send · \
+        "{} · type / or @ for suggestions (Tab completes) · + or drag a file in to send · \
          click the witchat/ title for settings and info (triple-click: panic wipe)",
         list.join(" · ")
     )

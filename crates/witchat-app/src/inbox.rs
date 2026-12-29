@@ -2,6 +2,7 @@
 //! DM delivery state, and which received DMs still need a read receipt.
 
 use crate::mesh_worker::Delivery;
+use crate::outbound::Queued;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use witchat_core::ChatLine;
@@ -18,6 +19,8 @@ pub enum Conversation {
         cell: String,
         pubkey: String,
     },
+    /// A private group, by group id (hex).
+    Group(String),
 }
 
 impl Conversation {
@@ -59,13 +62,23 @@ pub struct Entry {
     pub media: Option<Media>,
 }
 
+/// An outgoing file: still going out, or how much of it reached the radio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sending {
+    Percent(u8),
+    Done(Queued),
+}
+
 #[derive(Default)]
 pub struct Inbox {
     lines: Vec<Entry>,
     unread: HashMap<Conversation, usize>,
+    /// Chats marked unread by hand (iOS inbox "Mark as Unread"), until
+    /// opened. In memory only, like the counts.
+    marked: HashSet<Conversation>,
     delivery: HashMap<String, Delivery>,
-    /// Percent of an outgoing file handed to the radio, by line id.
-    sending: HashMap<String, u8>,
+    /// How far an outgoing file is in reaching the radio, by line id.
+    sending: HashMap<String, Sending>,
     read_sent: HashSet<String>,
     /// Bumped whenever lines change, so saved history knows when to write.
     revision: u64,
@@ -116,8 +129,24 @@ impl Inbox {
         }
         let incoming = !line.is_self;
         self.revision += 1;
-        self.lines.push(Entry { conv, line, system: false, media });
+        let at = self.slot(&conv, line.timestamp_ms);
+        self.lines.insert(at, Entry { conv, line, system: false, media });
         incoming && unseen
+    }
+
+    /// Where a line goes: just after the last line of `conv` that is not
+    /// newer, as iOS `insertionIndex`, so lines that come late by sync sit
+    /// in time order and equal times keep arrival order. A line newer than
+    /// the conversation's last goes at the end, as before.
+    fn slot(&self, conv: &Conversation, timestamp_ms: u64) -> usize {
+        let mut at = self.lines.len();
+        for (i, entry) in self.lines.iter().enumerate().rev().filter(|(_, e)| e.conv == *conv) {
+            if entry.line.timestamp_ms <= timestamp_ms {
+                break;
+            }
+            at = i;
+        }
+        at
     }
 
     /// A notice worth attention: like `push_system`, but unread unless `conv`
@@ -129,6 +158,19 @@ impl Inbox {
             *self.unread.entry(conv.clone()).or_default() += 1;
         }
         unseen
+    }
+
+    /// Both sides wrote in `conv`, notices aside (iOS `hasMutualDMConversation`).
+    pub fn has_mutual_dm(&self, conv: &Conversation) -> bool {
+        let (mut ours, mut theirs) = (false, false);
+        for entry in self.lines.iter().filter(|e| e.conv == *conv && !e.system) {
+            if entry.line.is_self {
+                ours = true;
+            } else {
+                theirs = true;
+            }
+        }
+        ours && theirs
     }
 
     /// Gray notice in `conv`; never unread, never read-receipted.
@@ -151,10 +193,36 @@ impl Inbox {
 
     pub fn open(&mut self, conv: &Conversation) {
         self.unread.remove(conv);
+        self.marked.remove(conv);
     }
 
     pub fn unread(&self, conv: &Conversation) -> usize {
         self.unread.get(conv).copied().unwrap_or(0)
+    }
+
+    pub fn mark_unread(&mut self, conv: &Conversation) {
+        self.marked.insert(conv.clone());
+    }
+
+    /// Unread lines, or marked unread by hand.
+    pub fn is_unread(&self, conv: &Conversation) -> bool {
+        self.unread(conv) > 0 || self.marked.contains(conv)
+    }
+
+    /// How much `conv` adds to the unread total: its count, or one for a
+    /// chat marked by hand.
+    pub fn attention(&self, conv: &Conversation) -> usize {
+        self.unread(conv).max(usize::from(self.marked.contains(conv)))
+    }
+
+    /// The sidebar badge: the count, a dot for a chat marked by hand, or
+    /// nothing.
+    pub fn badge(&self, conv: &Conversation) -> Option<String> {
+        match self.unread(conv) {
+            0 if self.marked.contains(conv) => Some("•".into()),
+            0 => None,
+            n => Some(n.to_string()),
+        }
     }
 
     /// Delivery only moves forward, except a late ack overrides a failure.
@@ -179,10 +247,14 @@ impl Inbox {
     }
 
     pub fn set_sending(&mut self, line_id: String, percent: u8) {
-        self.sending.insert(line_id, percent.min(100));
+        self.sending.insert(line_id, Sending::Percent(percent.min(99)));
     }
 
-    pub fn sending(&self, line_id: &str) -> Option<u8> {
+    pub fn set_queued(&mut self, line_id: String, queued: Queued) {
+        self.sending.insert(line_id, Sending::Done(queued));
+    }
+
+    pub fn sending(&self, line_id: &str) -> Option<Sending> {
         self.sending.get(line_id).copied()
     }
 
@@ -210,6 +282,7 @@ impl Inbox {
     pub fn clear(&mut self, conv: &Conversation) {
         self.lines.retain(|e| e.conv != *conv);
         self.unread.remove(conv);
+        self.marked.remove(conv);
         self.revision += 1;
     }
 
@@ -268,6 +341,51 @@ mod tests {
             is_self,
             is_private: private,
         }
+    }
+
+    fn at(id: &str, ms: u64) -> ChatLine {
+        ChatLine { timestamp_ms: ms, ..line(id, None, false, false) }
+    }
+
+    fn order(inbox: &Inbox, conv: &Conversation) -> Vec<String> {
+        inbox.entries().filter(|e| e.conv == *conv).map(|e| e.line.id.clone()).collect()
+    }
+
+    #[test]
+    fn a_late_line_takes_its_place_in_time() {
+        let mut inbox = Inbox::default();
+        let mesh = Conversation::Mesh;
+        inbox.push(at("t10", 10), &mesh);
+        assert_eq!(inbox.revision(), 1, "a new line is saved with history");
+        inbox.push(at("t30", 30), &mesh);
+        inbox.push_in(Conversation::Geo("u4".into()), at("geo5", 5), &mesh);
+        inbox.push(at("t20", 20), &mesh);
+        inbox.push(at("t5", 5), &mesh);
+        inbox.push(at("t20b", 20), &mesh);
+        inbox.push(at("t40", 40), &mesh);
+        assert_eq!(order(&inbox, &mesh), ["t5", "t10", "t20", "t20b", "t30", "t40"], "equal times keep arrival order");
+        assert_eq!(order(&inbox, &Conversation::Geo("u4".into())), ["geo5"], "other rooms do not count");
+        let all: Vec<_> = inbox.entries().map(|e| e.line.id.as_str()).collect();
+        assert_eq!(all, ["t5", "t10", "t20", "t20b", "t30", "geo5", "t40"], "only lines of the same room move");
+    }
+
+    #[test]
+    fn a_chat_marked_unread_shows_a_dot_until_opened_or_cleared() {
+        let mut inbox = Inbox::default();
+        let dm = Conversation::Dm("aa".into());
+        assert_eq!((inbox.badge(&dm), inbox.attention(&dm), inbox.is_unread(&dm)), (None, 0, false));
+        inbox.mark_unread(&dm);
+        assert_eq!((inbox.badge(&dm).as_deref(), inbox.attention(&dm), inbox.is_unread(&dm)), (Some("•"), 1, true));
+        inbox.push(line("1", Some("aa"), false, true), &Conversation::Mesh);
+        inbox.push(line("2", Some("aa"), false, true), &Conversation::Mesh);
+        assert_eq!((inbox.badge(&dm).as_deref(), inbox.attention(&dm)), (Some("2"), 2), "a count wins over the dot");
+        inbox.open(&dm);
+        assert_eq!((inbox.badge(&dm), inbox.attention(&dm), inbox.is_unread(&dm)), (None, 0, false));
+        inbox.push(line("3", Some("aa"), false, true), &Conversation::Mesh);
+        assert!(inbox.is_unread(&dm), "a count alone is unread");
+        inbox.mark_unread(&dm);
+        inbox.clear(&dm);
+        assert!(!inbox.is_unread(&dm));
     }
 
     #[test]
@@ -369,5 +487,15 @@ mod tests {
         inbox.push_in(b.clone(), line("G2", None, true, true), &Conversation::Mesh);
         assert_eq!(inbox.geo_dms(), vec![b, a.clone()]);
         assert_eq!(inbox.take_unreceipted(&a), vec!["G1".to_string()]);
+    }
+
+    #[test]
+    fn a_file_shows_as_done_only_from_its_outcome() {
+        let mut inbox = Inbox::default();
+        inbox.set_sending("f".into(), 100);
+        assert_eq!(inbox.sending("f"), Some(Sending::Percent(99)), "a percent is never the outcome");
+        inbox.set_queued("f".into(), Queued::Partly);
+        assert_eq!(inbox.sending("f"), Some(Sending::Done(Queued::Partly)));
+        assert_eq!(inbox.sending("g"), None);
     }
 }

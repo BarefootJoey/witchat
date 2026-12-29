@@ -70,7 +70,7 @@ impl Worker {
                 connected: p.connected,
                 verified: p.verified,
                 seen: p.last_seen.elapsed(),
-                caps: p.capabilities.map(|c| c.names()).unwrap_or_default(),
+                caps: p.capabilities.unwrap_or_default(),
             })
             .collect();
         Snapshot {
@@ -110,5 +110,8 @@ impl Worker {
         let snap = self.snapshot();
         let delta = self.diag.health_delta(snap.mesh.received_total(), snap.sent_total());
         tracing::info!(target: "witchat::health", "{}", snap.health_line(delta));
+        let relays_online = (!snap.relays.is_empty())
+            .then(|| snap.relays.iter().any(|r| r.state == witchat_nostr::relay_health::RelayState::Healthy));
+        send(&self.evt_tx, UiEvent::Health { nearby: snap.direct_peers(), relays_online });
     }
 }

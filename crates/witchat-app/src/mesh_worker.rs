@@ -1,189 +1,29 @@
 //! Background worker: owns the BLE radio, the mesh router, and the Nostr
 //! links, and talks to the GUI over two channels. Command handling lives in
-//! `worker_commands`.
+//! `worker_commands`, the main loop in `worker_loop` and the events the GUI
+//! hears in `ui_event`.
 
 use crate::geo_dm::GeoDmIn;
 use crate::geo_link::GeoLink;
-use crate::identity_store;
 use crate::ledger::Ledger;
 use crate::nostr_link::{NostrIn, NostrLink};
 use crate::outbound::Outbound;
 use anyhow::Result;
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use witchat_ble::{BleCentral, BleEvent};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use witchat_ble::BleEvent;
 use witchat_core::router::Ingest;
 use witchat_core::{ChatLine, MeshEvent, MeshRouter};
-use witchat_nostr::{derive_geo_seed, GeoMessage, InboundDm, Transport};
-use witchat_protocol::MediaKind;
+use witchat_nostr::{derive_geo_seed, GeoMessage, Transport};
+use witchat_protocol::PeerId;
 
 pub use crate::commands::{parse_command_line, Command};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Delivery {
-    Delivered,
-    Read,
-    Failed,
-    /// Not acknowledged yet; kept and sent again when the peer is back.
-    Queued,
-    /// Queued, and a sealed copy is with nearby couriers. `forward_secret`:
-    /// sealed to one of the recipient's one-time prekeys.
-    Couriered {
-        forward_secret: bool,
-    },
-}
-
-/// One sign of life in a location cell, for its people list and count.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GeoSighting {
-    pub geohash: String,
-    /// The sender's per-cell Nostr key, hex.
-    pub pubkey: String,
-    /// `nick#abcd` from a post; heartbeats carry none.
-    pub nickname: Option<String>,
-    pub teleported: bool,
-    /// Our own key for this cell.
-    pub mine: bool,
-}
-
-#[derive(Clone, Debug)]
-pub enum UiEvent {
-    Status(String),
-    /// Bluetooth is up; `advertising` says whether phones can also connect in.
-    Radio {
-        advertising: bool,
-    },
-    Me {
-        id: String,
-        nick: String,
-        fingerprint: String,
-        npub: String,
-    },
-    Peer {
-        id: String,
-        nick: String,
-    },
-    /// Seen via sync replay only; not reachable right now.
-    Known {
-        id: String,
-        nick: String,
-    },
-    PeerLost(String),
-    Fingerprint {
-        id: String,
-        fingerprint: String,
-    },
-    /// Session-delivered signing key matched the announce.
-    Authenticated {
-        id: String,
-        ok: bool,
-    },
-    /// We (un)favorited a peer.
-    Favorite {
-        id: String,
-        fingerprint: Option<String>,
-        on: bool,
-    },
-    /// A peer (un)favorited us, possibly telling us its Nostr key.
-    FavoritedBy {
-        id: String,
-        fingerprint: Option<String>,
-        on: bool,
-        npub: Option<String>,
-    },
-    Linking {
-        id: String,
-        name: String,
-    },
-    LinkLost(String),
-    Line(ChatLine),
-    /// An image, voice note or file saved at `path` (received or sent).
-    File {
-        line: ChatLine,
-        path: PathBuf,
-        kind: MediaKind,
-    },
-    /// A location-channel message; `line.id` is the sender's Nostr key.
-    GeoLine {
-        geohash: String,
-        line: ChatLine,
-    },
-    /// A private message between our `cell` key and `pubkey` (iOS GeoDM).
-    GeoDm {
-        cell: String,
-        pubkey: String,
-        line: ChatLine,
-    },
-    /// Someone (maybe us) posted or sent presence in a location cell.
-    GeoSeen(GeoSighting),
-    GeoJoined(String),
-    GeoLeft(String),
-    /// Noise session state for a peer: `handshaking`, `secured`, or `failed`.
-    Session {
-        id: String,
-        state: String,
-    },
-    /// Delivery state for one of our DMs.
-    Receipt {
-        message_id: String,
-        state: Delivery,
-    },
-    /// How much of a file we are sending has left (chat line id, 0-100).
-    Progress {
-        id: String,
-        percent: u8,
-    },
-    /// A peer is (or stopped) talking live (push-to-talk), to us or in `#mesh`.
-    Talking {
-        id: String,
-        on: bool,
-        public: bool,
-    },
-    /// Our signed `bitchat://verify` string for the "verify me" QR.
-    MyQr(String),
-    /// We challenged the owner of a checked QR and await the answer.
-    QrRequested {
-        id: String,
-        nick: String,
-    },
-    /// A pasted or opened QR was rejected before any challenge.
-    QrRejected(String),
-    /// A peer answered the challenge for its scanned QR.
-    QrVerified {
-        id: String,
-        fingerprint: String,
-        npub: Option<String>,
-    },
-    /// A peer scanned our QR and we answered its challenge.
-    QrChallenged {
-        id: String,
-        fingerprint: Option<String>,
-    },
-    /// The peer's answer did not match the scanned QR's signing key.
-    QrMismatch(String),
-    /// With Tor on: whether relay traffic can get through it.
-    Tor(witchat_nostr::TorHealth),
-    /// A `/ping` or `/trace` reply about the peer `id` (or the typed name).
-    Diagnostic {
-        id: String,
-        text: String,
-    },
-    /// Debug-tab state, every couple of seconds while the tab is open.
-    Diag(Box<crate::diag::Snapshot>),
-    /// A redacted diagnostics report, ready for the clipboard.
-    DiagReport(String),
-    Error(String),
-    /// Bluetooth is stuck; offer [`Command::ResetBluetooth`].
-    NeedsReset(String),
-    /// The radio was reset and the worker has stopped; start a fresh
-    /// witchat and exit.
-    Relaunch,
-}
+pub use crate::ui_event::{Delivery, GeoSighting, UiEvent};
+use crate::worker_loop::{mesh_loop, push_mesh};
 
 pub struct MeshHandle {
     pub tx: UnboundedSender<Command>,
@@ -198,7 +38,7 @@ impl MeshHandle {
     /// Have the worker release Bluetooth (`BleCentral::shutdown`) and wait
     /// for it, at most [`STOP_WAIT`]. Later calls return at once.
     pub fn stop(&self) {
-        stop_worker(&self.tx);
+        let _ = stop_worker(&self.tx);
     }
 }
 
@@ -208,15 +48,30 @@ impl Drop for MeshHandle {
     }
 }
 
-fn stop_worker(tx: &UnboundedSender<Command>) {
+#[derive(Debug, PartialEq, Eq)]
+enum StopOutcome {
+    Released,
+    /// The worker had already returned. A second stop (an explicit `stop`,
+    /// then `Drop`) can still queue its request just before the worker
+    /// drops the channel, and that request is discarded unanswered.
+    AlreadyStopped,
+    TimedOut,
+}
+
+fn stop_worker(tx: &UnboundedSender<Command>) -> StopOutcome {
     let (done_tx, done_rx) = mpsc::channel();
     if tx.send(Command::Shutdown(done_tx)).is_err() {
-        return;
+        return StopOutcome::AlreadyStopped;
     }
-    if done_rx.recv_timeout(STOP_WAIT).is_err() {
-        tracing::warn!(
-            "mesh worker did not release Bluetooth in time; phones may not connect to the next run for a few minutes"
-        );
+    match done_rx.recv_timeout(STOP_WAIT) {
+        Ok(()) => StopOutcome::Released,
+        Err(mpsc::RecvTimeoutError::Disconnected) => StopOutcome::AlreadyStopped,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            tracing::warn!(
+                "mesh worker did not release Bluetooth in time; phones may not connect to the next run for a few minutes"
+            );
+            StopOutcome::TimedOut
+        }
     }
 }
 
@@ -228,7 +83,7 @@ static WORKER: std::sync::OnceLock<UnboundedSender<Command>> = std::sync::OnceLo
 #[cfg(windows)]
 pub fn stop_running_worker() {
     if let Some(tx) = WORKER.get() {
-        stop_worker(tx);
+        let _ = stop_worker(tx);
     }
 }
 
@@ -286,6 +141,13 @@ fn forward_with_wake(worker_rx: Receiver<UiEvent>) -> Result<Receiver<UiEvent>> 
     Ok(rx)
 }
 
+/// A router that relays only broadcast carriers whose Nostr event verifies.
+pub(crate) fn new_router(identity: witchat_crypto::Identity) -> MeshRouter {
+    let mut router = MeshRouter::new(identity);
+    router.set_carrier_gate(Box::new(witchat_nostr::gateway::relay_gate()));
+    router
+}
+
 /// Everything the worker owns. Fields are crate-visible for `worker_commands`.
 pub(crate) struct Worker {
     pub(crate) router: MeshRouter,
@@ -314,11 +176,23 @@ pub(crate) struct Worker {
     /// Where heard peers' Noise keys are kept between runs.
     pub(crate) peer_keys: crate::peer_keys::PeerKeysFile,
     pub(crate) prekey_file: crate::prekey_file::PrekeyFile,
+    pub(crate) group_file: crate::group_file::GroupFile,
+    /// A DM relay was connected at the last check: groups send over Nostr,
+    /// and the gateway publishes deposits instead of holding them.
+    pub(crate) group_relay_up: bool,
     pub(crate) diag: crate::diag::DiagState,
     pub(crate) relays: crate::relay_schedule::RelaySchedule,
     pub(crate) stay_awake: crate::stay_awake::StayAwake,
     /// The user's setting; held only while relaying on mains power.
     pub(crate) stay_awake_wanted: bool,
+    pub(crate) gateway: crate::worker_gateway::GatewayLink,
+    pub(crate) bridge: crate::worker_bridge::BridgeLink,
+    pub(crate) courier: crate::worker_courier::CourierLink,
+    /// Peers sent our Nostr route on this connection (iOS `sentNostrRouteExchanges`).
+    pub(crate) route_sent: crate::route_exchange::RouteGate,
+    /// The routes last sent to the window, so only changes go out.
+    pub(crate) reach_sent: std::collections::BTreeMap<String, crate::reach::Reach>,
+    pub(crate) advertise: crate::advertise::AdvertiseRetry,
 }
 
 impl Worker {
@@ -349,6 +223,7 @@ impl Worker {
             geo_dm_in.clone(),
             dm_seen.clone(),
             evt_tx.clone(),
+            nostr_in.gateway.clone(),
         );
         (nostr, geo)
     }
@@ -400,8 +275,20 @@ impl Worker {
     fn apply_ingest_from(&mut self, ingest: Ingest, ingress: Option<&str>) {
         for event in ingest.events {
             let Some(event) = self.through_outbox(event) else { continue };
+            let Some(event) = self.on_group_event(event) else { continue };
             match event {
                 MeshEvent::FileReceived(file) => self.on_file(file),
+                MeshEvent::NostrCarrier { from, payload, directed } => self.on_carrier(&from, &payload, directed),
+                MeshEvent::NostrRoute { peer, noise_key, text } => self.on_nostr_route(&peer, &noise_key, &text),
+                MeshEvent::PeerLost(peer) => {
+                    self.route_sent.forget(&peer);
+                    self.out.links().unbind_peer(&peer.hex);
+                    push_mesh(&self.router, &self.evt_tx, MeshEvent::PeerLost(peer));
+                }
+                MeshEvent::PublicMessage(line) => {
+                    self.bridge_radio(&line);
+                    push_mesh(&self.router, &self.evt_tx, MeshEvent::PublicMessage(line));
+                }
                 other => push_mesh(&self.router, &self.evt_tx, other),
             }
         }
@@ -418,6 +305,9 @@ impl Worker {
         }
         for packet in ingest.outbox {
             self.out.send(&packet);
+        }
+        if !ingest.nostr.is_empty() {
+            self.nostr.send_group(ingest.nostr);
         }
         self.save_courier_state();
         self.prekey_file.save_if_dirty(&mut self.router);
@@ -447,7 +337,7 @@ impl Worker {
         }
     }
 
-    fn on_geo(&self, msg: GeoMessage) {
+    pub(crate) fn on_geo(&self, msg: GeoMessage) {
         let mine = self.geo.my_pubkey(&msg.geohash) == msg.pubkey;
         send(
             &self.evt_tx,
@@ -457,6 +347,7 @@ impl Worker {
                 nickname: (!msg.presence).then(|| msg.nickname.clone()),
                 teleported: msg.teleported,
                 mine,
+                history_at: msg.history.then_some(msg.created_at),
             }),
         );
         if msg.presence || msg.sample {
@@ -475,7 +366,7 @@ impl Worker {
         send(&self.evt_tx, UiEvent::GeoLine { geohash: msg.geohash, line });
     }
 
-    fn handle_ble(&mut self, event: BleEvent) {
+    pub(crate) fn handle_ble(&mut self, event: BleEvent) {
         let evt_tx = &self.evt_tx;
         match event {
             BleEvent::Adapter(info) => {
@@ -487,9 +378,13 @@ impl Worker {
                 self.diag.prune_links();
             }
             BleEvent::Radio { ready, detail } => {
+                // The footer shows this too, but only the log survives for a bug report.
+                tracing::info!(ready, %detail, "BLE radio");
                 if ready {
+                    self.advertise.radio_back(std::time::Instant::now());
                     send(evt_tx, UiEvent::Status(detail));
                 } else {
+                    self.advertise.radio_off();
                     for gone in self.router.peers.drain() {
                         send(evt_tx, UiEvent::PeerLost(gone.hex));
                     }
@@ -502,8 +397,12 @@ impl Worker {
             }
             BleEvent::Connected { id, name } => {
                 tracing::info!(%name, "BLE link up");
+                if id.starts_with("in:") && self.advertise.phone_subscribed() {
+                    tracing::info!(%name, "BLE role: a phone came back to our service; keeping it");
+                    self.report_role(self.diag.role.clone());
+                }
                 self.out.links().up(&id, std::time::Instant::now());
-                send(evt_tx, UiEvent::LinkLost(id));
+                send(&self.evt_tx, UiEvent::LinkUp { id: id.clone(), name });
                 // Phones list us as soon as they hear an announce; do not
                 // make a returning peer wait for the 15 s timer.
                 if let Some(announce) = self.announce_packet() {
@@ -512,8 +411,12 @@ impl Worker {
                 self.out.flush_spool();
             }
             BleEvent::Disconnected(id) => {
-                self.out.links().down(&id);
-                send(evt_tx, UiEvent::LinkLost(id));
+                if id == "in:bluez" {
+                    self.out.links().down_inbound();
+                } else {
+                    self.out.links().down(&id);
+                }
+                send(evt_tx, UiEvent::LinkDown(id));
             }
             BleEvent::Error(err) => send(evt_tx, UiEvent::Error(err)),
             BleEvent::NeedsReset(hint) => send(evt_tx, UiEvent::NeedsReset(hint)),
@@ -523,7 +426,8 @@ impl Worker {
                     self.bind_link(&from, &peer.hex);
                 }
                 self.router.link_degree = self.out.links().degree();
-                let ingest = self.router.ingest(&data);
+                let neighbor = self.out.links().peer_of(&from).map(PeerId::from_hex);
+                let ingest = self.router.ingest_via(&data, neighbor.as_ref());
                 self.apply_ingest_from(ingest, Some(&from));
             }
         }
@@ -551,247 +455,10 @@ impl Worker {
     }
 }
 
-const HEALTH_EVERY: Duration = Duration::from_secs(60);
-const POWER_EVERY: Duration = Duration::from_secs(30);
 const WAKE_GAP: Duration = Duration::from_millis(50);
 /// The work is I/O-bound; one worker per core (28 on some PCs) only adds
 /// threads and memory.
 const WORKER_THREADS: usize = 4;
-
-async fn mesh_loop(
-    radio: Radio,
-    nickname: Option<String>,
-    transport: Transport,
-    mut cmd_rx: UnboundedReceiver<Command>,
-    evt_tx: Sender<UiEvent>,
-) -> Result<()> {
-    let mut router = MeshRouter::new(identity_store::load_or_create(nickname)?);
-    let ledger = Ledger::media();
-    let dm_seen = Arc::new(Ledger::nostr_dms());
-    crate::relay_refresh::load_cached();
-    router.restore_media_receipts(ledger.ids().into_iter().chain(dm_seen.ids()));
-    send(&evt_tx, UiEvent::Status(format!("identity {}  nick {}", router.local_peer_id(), router.identity.nickname)));
-    send(&evt_tx, UiEvent::Status(crate::key_protect::Protection::current().describe().into()));
-    if let Some(dir) = crate::logging::log_dir() {
-        send(&evt_tx, UiEvent::Status(format!("logs {}", dir.display())));
-    }
-    let central = connect_central(radio.testnet, &evt_tx).await;
-    let mut ble_rx = central.as_ref().map(|c| c.subscribe());
-    let mut diag = crate::diag::DiagState::default();
-    if central.is_some() {
-        let held = crate::ble_held::still_held().await;
-        if !held.is_empty() {
-            tracing::warn!(phones = held.len(), "Windows still holds connections from the last run; offering a reset");
-            send(&evt_tx, UiEvent::NeedsReset(crate::ble_held::HINT.into()));
-        }
-    }
-    if let Some(c) = &central {
-        let (advertising, status) = if !radio.advertise {
-            (false, "central-only: advertising off (--no-advertise)".to_string())
-        } else {
-            match c.start_peripheral().await {
-                Ok(status) => (true, status),
-                Err(err) => (false, format!("central-only: {err}")),
-            }
-        };
-        tracing::info!(%status, "BLE role");
-        send(&evt_tx, UiEvent::Radio { advertising });
-        send(&evt_tx, UiEvent::Status(status.clone()));
-        diag.advertising = advertising;
-        diag.role = status;
-    } else {
-        diag.role = "no Bluetooth adapter".into();
-    }
-    let out = Outbound::spawn(central, evt_tx.clone());
-    let (dms, mut dm_rx): (_, UnboundedReceiver<InboundDm>) = unbounded_channel();
-    let (unsent, mut unsent_rx): (_, UnboundedReceiver<String>) = unbounded_channel();
-    let nostr_in = NostrIn { dms, unsent };
-    let (geo_in, mut geo_rx): (_, UnboundedReceiver<GeoMessage>) = unbounded_channel();
-    let (geo_dm_in, mut geo_dm_rx): (GeoDmIn, UnboundedReceiver<(String, InboundDm)>) = unbounded_channel();
-    let (nostr, geo) = Worker::links_for(&router, transport, &nostr_in, &geo_in, &geo_dm_in, &dm_seen, &evt_tx).await;
-    let mut w = Worker {
-        router,
-        out,
-        nostr,
-        geo,
-        evt_tx,
-        blocked: HashSet::new(),
-        ledger,
-        dm_seen,
-        nostr_in,
-        geo_in,
-        geo_dm_in,
-        transport,
-        tor_watch: None,
-        relay_refresh: crate::relay_refresh::spawn(transport),
-        outbox: crate::outbox::Outbox::open_default(),
-        carried: crate::carried::CarriedFile::open_default(),
-        peer_keys: crate::peer_keys::PeerKeysFile::open_default(),
-        prekey_file: crate::prekey_file::PrekeyFile::open_default(),
-        diag,
-        relays: Default::default(),
-        stay_awake: Default::default(),
-        stay_awake_wanted: false,
-    };
-    w.router.courier.store = w.carried.load();
-    w.router.courier.restore_known_keys(w.peer_keys.load());
-    w.prekey_file.load_into(&mut w.router);
-    w.watch_tor();
-    w.announce_me();
-    w.send_announce();
-
-    let mut announce_tick = tokio::time::interval(Duration::from_secs(15));
-    let mut dm_tick = tokio::time::interval(Duration::from_secs(5));
-    let mut diag_tick = tokio::time::interval(Duration::from_secs(2));
-    let mut health_tick = tokio::time::interval_at(tokio::time::Instant::now() + HEALTH_EVERY, HEALTH_EVERY);
-    let mut power_tick = tokio::time::interval(POWER_EVERY);
-    loop {
-        tokio::select! {
-            _ = announce_tick.tick() => {
-                w.send_announce();
-                for gone in w.router.peers.expire(Duration::from_secs(90)) {
-                    send(&w.evt_tx, UiEvent::PeerLost(gone.hex));
-                }
-            }
-            _ = dm_tick.tick() => {
-                let mut tick = w.router.tick_private();
-                tick.events.extend(w.router.expire_pings());
-                tick.outbox.extend(w.router.resync_fragments());
-                w.router.courier.store.prune(witchat_protocol::packet::now_millis());
-                w.out.prune_spool();
-                w.apply_ingest(tick);
-                w.expire_outbox();
-            }
-            _ = diag_tick.tick() => w.push_diag(),
-            _ = health_tick.tick() => w.log_health(),
-            _ = power_tick.tick() => {
-                if let Some(central) = w.out.central() {
-                    central.set_low_power(radio.low_power || crate::power::on_battery());
-                }
-                w.update_stay_awake();
-            }
-            event = async {
-                match ble_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                match event {
-                    Ok(event) => w.handle_ble(event),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(skipped = n, "BLE event channel lagged; frames dropped");
-                    }
-                    Err(_) => ble_rx = None,
-                }
-            }
-            Some(dm) = dm_rx.recv() => {
-                if let Some(id) = w.nostr.on_inbound(dm) {
-                    w.outbox_acked(&id);
-                }
-            }
-            Some(id) = unsent_rx.recv() => w.nostr_unsent(&id),
-            Some(msg) = geo_rx.recv() => w.on_geo(msg),
-            Some((cell, dm)) = geo_dm_rx.recv() => w.geo.dms.on_inbound(cell, dm),
-            Some(cmd) = cmd_rx.recv() => match cmd {
-                Command::Shutdown(done) => {
-                    if let Some(central) = w.out.central() {
-                        crate::ble_held::save(&central.shutdown().await);
-                    }
-                    let _ = done.send(());
-                    return Ok(());
-                }
-                Command::ResetBluetooth => {
-                    if w.reset_bluetooth().await {
-                        return Ok(());
-                    }
-                }
-                cmd => w.handle_command(cmd).await,
-            },
-        }
-    }
-}
-
-async fn connect_central(testnet: bool, evt_tx: &Sender<UiEvent>) -> Option<Arc<BleCentral>> {
-    let central = match BleCentral::connect_adapter().await {
-        Ok(mut c) => {
-            c.include_testnet(testnet);
-            Arc::new(c)
-        }
-        Err(_) => {
-            send(evt_tx, UiEvent::Error("no Bluetooth adapter - mesh radio offline".into()));
-            return None;
-        }
-    };
-    let scan_c = central.clone();
-    tokio::spawn(async move {
-        scan_c.maintain_scan().await;
-    });
-    let pump_c = central.clone();
-    tokio::spawn(async move {
-        let _ = pump_c.pump().await;
-    });
-    Some(central)
-}
-
-fn push_mesh(router: &MeshRouter, evt_tx: &Sender<UiEvent>, event: MeshEvent) {
-    let receipt = |message_id, state| UiEvent::Receipt { message_id, state };
-    let fingerprint = |id: &witchat_protocol::PeerId| {
-        if let Some(fingerprint) = router.peer_fingerprint(id) {
-            send(evt_tx, UiEvent::Fingerprint { id: id.hex.clone(), fingerprint });
-        }
-    };
-    match event {
-        MeshEvent::Status(s) => send(evt_tx, UiEvent::Status(s)),
-        MeshEvent::PeerDiscovered(id, nick) => {
-            send(evt_tx, UiEvent::Peer { id: id.hex.clone(), nick });
-            fingerprint(&id);
-        }
-        MeshEvent::PeerKnown(id, nick) => {
-            send(evt_tx, UiEvent::Known { id: id.hex.clone(), nick });
-            fingerprint(&id);
-        }
-        MeshEvent::PeerAuthenticated(id, ok) => {
-            fingerprint(&id);
-            send(evt_tx, UiEvent::Authenticated { id: id.hex, ok });
-        }
-        MeshEvent::FavoriteNotice(id, notice) => send(
-            evt_tx,
-            UiEvent::FavoritedBy {
-                fingerprint: router.peer_fingerprint(&id),
-                id: id.hex,
-                on: notice.favorite,
-                npub: notice.npub,
-            },
-        ),
-        MeshEvent::PeerLost(id) => send(evt_tx, UiEvent::PeerLost(id.hex)),
-        MeshEvent::PublicMessage(line) | MeshEvent::PrivateMessage(line) => send(evt_tx, UiEvent::Line(line)),
-        MeshEvent::HandshakeProgress(id, state) => send(evt_tx, UiEvent::Session { id: id.hex, state }),
-        MeshEvent::Delivered(_, id) => send(evt_tx, receipt(id, Delivery::Delivered)),
-        MeshEvent::Read(_, id) => send(evt_tx, receipt(id, Delivery::Read)),
-        MeshEvent::DeliveryFailed(_, id) => send(evt_tx, receipt(id, Delivery::Failed)),
-        MeshEvent::Error(err) => send(evt_tx, UiEvent::Error(err)),
-        MeshEvent::VoiceLive { peer, live, public, .. } => {
-            send(evt_tx, UiEvent::Talking { id: peer.hex, on: live, public })
-        }
-        MeshEvent::QrVerified(id, fingerprint, npub) => {
-            send(evt_tx, UiEvent::QrVerified { id: id.hex, fingerprint, npub })
-        }
-        MeshEvent::QrChallenged(id) => {
-            send(evt_tx, UiEvent::QrChallenged { fingerprint: router.peer_fingerprint(&id), id: id.hex })
-        }
-        MeshEvent::QrMismatch(id) => send(evt_tx, UiEvent::QrMismatch(id.hex)),
-        MeshEvent::Pong { peer, rtt_ms, hops } => {
-            let text = crate::diagnostics::pong_text(&crate::diagnostics::nick(router, &peer), rtt_ms, hops);
-            send(evt_tx, UiEvent::Diagnostic { id: peer.hex, text })
-        }
-        MeshEvent::PingTimeout(peer) => {
-            let text = format!("no reply from {}", crate::diagnostics::nick(router, &peer));
-            send(evt_tx, UiEvent::Diagnostic { id: peer.hex, text })
-        }
-        // Needs disk access and the block list; `Worker::apply_ingest` routes it.
-        MeshEvent::FileReceived(_) => {}
-    }
-}
 
 pub(crate) fn send(tx: &Sender<UiEvent>, event: UiEvent) {
     let _ = tx.send(event);
@@ -801,6 +468,13 @@ pub(crate) fn send(tx: &Sender<UiEvent>, event: UiEvent) {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn every_worker_router_gates_broadcast_carriers() {
+        let fresh = MeshRouter::new(witchat_crypto::Identity::generate("plain"));
+        assert!(!fresh.has_carrier_gate());
+        assert!(new_router(witchat_crypto::Identity::generate("worker")).has_carrier_gate());
+    }
 
     #[test]
     fn stop_waits_for_the_worker_once_then_returns_at_once() {
@@ -821,5 +495,25 @@ mod tests {
         let again = Instant::now();
         drop(handle);
         assert!(again.elapsed() < Duration::from_millis(50), "a stopped worker is not waited on again");
+    }
+
+    /// `/quit` stops, then the handle's `Drop` stops again while the worker
+    /// is still returning: the second request is dropped unanswered. That
+    /// is not a timeout, so it must not warn that Bluetooth is still held.
+    #[test]
+    fn a_stop_request_dropped_by_an_exiting_worker_is_not_a_timeout() {
+        let (tx, mut rx) = unbounded_channel();
+        let worker = thread::spawn(move || {
+            let Some(Command::Shutdown(first)) = rx.blocking_recv() else { panic!("expected a shutdown") };
+            first.send(()).unwrap();
+            let Some(Command::Shutdown(_second)) = rx.blocking_recv() else { panic!("expected a second shutdown") };
+            // Returning drops `_second` and the receiver, as the worker does.
+        });
+        assert_eq!(stop_worker(&tx), StopOutcome::Released);
+        let start = Instant::now();
+        assert_eq!(stop_worker(&tx), StopOutcome::AlreadyStopped);
+        assert!(start.elapsed() < STOP_WAIT, "returned without waiting out the timeout");
+        worker.join().unwrap();
+        assert_eq!(stop_worker(&tx), StopOutcome::AlreadyStopped, "a closed channel is already stopped");
     }
 }

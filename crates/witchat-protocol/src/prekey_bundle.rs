@@ -165,4 +165,67 @@ mod tests {
         assert!(PrekeyBundle::decode(&dup.encode().unwrap()).is_none(), "duplicate ids");
         assert!(PrekeyBundle::decode(&wire[..wire.len() - 6]).is_none(), "truncated");
     }
+
+    /// The wire bytes of `bundle(2)` with the prekeys TLV value replaced.
+    fn with_prekeys_value(value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        tlv(&mut out, T_NOISE_KEY, &[7; KEY_LEN]);
+        tlv(&mut out, T_PREKEYS, value);
+        tlv(&mut out, T_GENERATED_AT, &[0; 8]);
+        tlv(&mut out, T_SIGNATURE, &[9; SIGNATURE_LEN]);
+        out
+    }
+
+    #[test]
+    fn eight_prekeys_is_the_inclusive_cap() {
+        let full = bundle(MAX_PREKEYS as u32);
+        assert_eq!(PrekeyBundle::decode(&full.encode().unwrap()), Some(full));
+        let nine: Vec<u8> = (0..9u8).flat_map(|i| [&[0, 0, 0, i][..], &[i; KEY_LEN]].concat()).collect();
+        assert!(PrekeyBundle::decode(&with_prekeys_value(&nine)).is_none());
+        assert!(PrekeyBundle::decode(&with_prekeys_value(&nine[..8 * ENTRY_LEN])).is_some());
+    }
+
+    #[test]
+    fn prekeys_value_must_be_whole_entries() {
+        assert!(PrekeyBundle::decode(&with_prekeys_value(&[])).is_none(), "empty");
+        assert!(PrekeyBundle::decode(&with_prekeys_value(&[1; ENTRY_LEN - 1])).is_none(), "short entry");
+        assert!(PrekeyBundle::decode(&with_prekeys_value(&[1; ENTRY_LEN + 1])).is_none(), "trailing byte");
+        let one = PrekeyBundle::decode(&with_prekeys_value(&[1; ENTRY_LEN])).unwrap();
+        assert_eq!(one.prekeys, vec![Prekey { id: 0x0101_0101, public: [1; KEY_LEN] }]);
+    }
+
+    #[test]
+    fn every_fixed_field_is_required_at_its_exact_length() {
+        let wire = bundle(1).encode().unwrap();
+        // TLV starts: noise 0, prekeys 35, generated 74, signature 85.
+        for (start, end, what) in [(0, 35, "noise key"), (35, 74, "prekeys"), (74, 85, "time"), (85, 152, "signature")]
+        {
+            let missing = [&wire[..start], &wire[end..]].concat();
+            assert!(PrekeyBundle::decode(&missing).is_none(), "no {what}");
+        }
+        for (ty, len) in [(T_NOISE_KEY, KEY_LEN - 1), (T_GENERATED_AT, 7), (T_SIGNATURE, SIGNATURE_LEN + 1)] {
+            let mut bad = wire.clone();
+            tlv(&mut bad, ty, &vec![0; len]);
+            assert!(PrekeyBundle::decode(&bad).is_none(), "type {ty} with {len} bytes");
+        }
+    }
+
+    #[test]
+    fn signable_bytes_change_with_every_field() {
+        let base = bundle(2);
+        let edits: [fn(&mut PrekeyBundle); 4] = [
+            |b| b.noise_static[0] ^= 1,
+            |b| b.prekeys[1].id ^= 1,
+            |b| b.prekeys[1].public[0] ^= 1,
+            |b| b.generated_at ^= 1,
+        ];
+        for edit in edits {
+            let mut b = base.clone();
+            edit(&mut b);
+            assert_ne!(b.signable_bytes(), base.signable_bytes());
+        }
+        let mut b = base.clone();
+        b.signature = [0; SIGNATURE_LEN];
+        assert_eq!(b.signable_bytes(), base.signable_bytes(), "the signature is not signed");
+    }
 }

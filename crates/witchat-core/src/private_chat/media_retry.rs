@@ -109,4 +109,15 @@ mod tests {
         assert_eq!(retry.expire(t0 + RETENTION).len(), 1);
         assert!(retry.due(&peer, 9, t0 + RETENTION).is_empty());
     }
+
+    #[test]
+    fn a_file_is_resent_until_just_before_its_retention_ends() {
+        assert_eq!(MAX_RETAINED_BYTES, 4_194_304);
+        let peer = PeerId::from_hex("cc".repeat(8));
+        let t0 = Instant::now();
+        let mut retry = MediaRetry::default();
+        retry.retain("a".into(), peer.clone(), file(10), 1, t0);
+        assert!(retry.due(&peer, 2, t0 + RETENTION).is_empty(), "the retention is exclusive");
+        assert_eq!(retry.due(&peer, 3, t0 + RETENTION - Duration::from_millis(1)).len(), 1);
+    }
 }

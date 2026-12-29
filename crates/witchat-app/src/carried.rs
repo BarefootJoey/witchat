@@ -5,7 +5,7 @@
 
 use crate::{app_dirs, key_protect};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use witchat_core::courier::store::{Carried, CourierStore};
 use witchat_protocol::packet::now_millis;
 
@@ -52,19 +52,13 @@ impl CarriedFile {
     }
 }
 
-fn write(path: &PathBuf, store: &CourierStore) -> anyhow::Result<()> {
+fn write(path: &Path, store: &CourierStore) -> anyhow::Result<()> {
     if store.is_empty() {
         let _ = fs::remove_file(path);
         return Ok(());
     }
     let sealed = key_protect::protect(&serde_json::to_vec(store.saved())?)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("sealed.tmp");
-    fs::write(&tmp, sealed)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::private_file::replace(path, &sealed)
 }
 
 #[cfg(test)]

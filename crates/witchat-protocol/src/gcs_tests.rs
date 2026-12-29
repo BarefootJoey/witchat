@@ -71,3 +71,51 @@ fn packet_id_hashes_type_sender_time_payload() {
     packet.is_rsr = true;
     assert_eq!(packet_id(&packet)[..], Sha256::digest(&pre)[..16], "TTL and RSR flag are not hashed");
 }
+
+#[test]
+fn h64_is_the_first_eight_digest_bytes_without_the_top_bit() {
+    let id = [0x42; 16];
+    let digest = Sha256::digest(id);
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    assert_eq!(h64(&id), u64::from_be_bytes(first) & (u64::MAX >> 1));
+    // Over many ids the top bit is always clear and the rest varies.
+    let hashes: Vec<u64> = (0..64u8).map(|b| h64(&[b; 16])).collect();
+    assert!(hashes.iter().all(|h| h >> 63 == 0));
+    assert!(hashes.iter().any(|h| h >> 62 == 1), "bit 62 survives the mask");
+}
+
+#[test]
+fn a_whole_number_of_bytes_gets_no_padding_byte() {
+    // Delta 21 at P = 2: q = 5, so "11111 0 00" is exactly one byte.
+    assert_eq!(encode(&[21], 2), vec![0xF8]);
+    assert_eq!(decode_sorted(2, 22, &[0xF8]), vec![21]);
+}
+
+#[test]
+fn p_out_of_range_decodes_to_nothing_even_with_a_valid_m() {
+    // At P = 0 a zero byte would read as eight deltas of 1.
+    assert!(decode_sorted(0, 1000, &[0]).is_empty());
+}
+
+#[test]
+fn a_filter_exactly_filling_its_budget_is_kept_whole() {
+    let ids = ids(200);
+    let filter = build(&ids, 16, 0.01);
+    assert_eq!((filter.data.len(), filter.included), (16, 14));
+}
+
+#[test]
+fn the_estimate_always_fits_the_budget() {
+    for max in 1..200 {
+        let filter = build(&ids(300), max, 0.01);
+        assert!(filter.data.len() <= max, "max {max}");
+        assert_eq!(filter.included, estimate_max_elements(max, filter.p).min(300), "max {max}");
+    }
+}
+
+#[test]
+fn a_zero_budget_gives_an_empty_filter() {
+    let filter = build(&ids(10), 0, 0.01);
+    assert_eq!((filter.data.len(), filter.included), (0, 0));
+}

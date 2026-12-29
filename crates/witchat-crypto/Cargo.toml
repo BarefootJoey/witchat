@@ -11,9 +11,14 @@ witchat-protocol.workspace = true
 chacha20poly1305.workspace = true
 ed25519-dalek.workspace = true
 rand.workspace = true
+secp256k1.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 snow.workspace = true
 thiserror.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
+
+[lints]
+workspace = true

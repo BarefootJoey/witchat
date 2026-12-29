@@ -2,6 +2,7 @@
 //! phones witchat used recently? Run it with witchat closed. A phone still
 //! "connected" then is the leftover connection that keeps phones from
 //! reappearing until Bluetooth is turned off and on.
+#![allow(clippy::print_stdout, clippy::print_stderr, reason = "command-line entry point: the terminal is its output")]
 
 use anyhow::Result;
 

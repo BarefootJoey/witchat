@@ -7,7 +7,8 @@ body:
       value: |
         Thanks for reporting. The diagnostics report is the most useful thing you can attach:
         open **witchat/ → debug → copy diagnostics report**, or run `witchat --diag` in a terminal.
-        It leaves out message text, keys and nicknames and shortens ids, but please read it before posting.
+        It numbers peers and devices within the report and leaves out messages, names, keys and log lines.
+        Please read it before posting.
   - type: textarea
     id: what
     attributes:
@@ -37,7 +38,7 @@ body:
     attributes:
       label: witchat version
       description: The `build:` line of the diagnostics report.
-      placeholder: witchat 0.1.0 (abc123def456) windows/x86_64
+      placeholder: witchat 0.x.y (abc123def456) windows/x86_64
     validations:
       required: true
   - type: textarea

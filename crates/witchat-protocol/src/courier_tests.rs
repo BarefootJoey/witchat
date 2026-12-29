@@ -79,3 +79,46 @@ fn malformed_envelopes_are_rejected() {
     assert_eq!(CourierEnvelope::decode(&unknown), Some(vector_envelope()), "unknown TLVs are skipped");
     assert!(CourierEnvelope::decode(&[]).is_none());
 }
+
+#[test]
+fn limits_match_ios() {
+    assert_eq!(MAX_CIPHERTEXT, 16_384);
+    assert_eq!(MAX_LIFETIME_MS, 86_400_000);
+    assert_eq!((MAX_COPIES, INITIAL_COPIES), (8, 4));
+}
+
+fn envelope(ciphertext: Vec<u8>) -> CourierEnvelope {
+    CourierEnvelope::new([1; TAG_LEN], EXPIRY_MS, ciphertext, 1)
+}
+
+#[test]
+fn ciphertext_must_be_one_byte_to_the_cap() {
+    let at_cap = envelope(vec![7; MAX_CIPHERTEXT]);
+    assert_eq!(CourierEnvelope::decode(&at_cap.encode().unwrap()), Some(at_cap));
+    assert!(envelope(vec![7; MAX_CIPHERTEXT + 1]).encode().is_none());
+    assert!(envelope(vec![]).encode().is_none());
+}
+
+#[test]
+fn decode_refuses_bad_ciphertext_and_copies_lengths_even_after_a_good_one() {
+    let good = envelope(b"ct".to_vec()).encode().unwrap();
+    for bad in [
+        vec![T_CIPHERTEXT, 0, 0],
+        [&[T_CIPHERTEXT, 0x40, 0x01][..], &vec![0; MAX_CIPHERTEXT + 1]].concat(),
+        vec![T_COPIES, 0, 2, 3, 3],
+        vec![T_COPIES, 0, 0],
+    ] {
+        let data = [good.clone(), bad].concat();
+        assert!(CourierEnvelope::decode(&data).is_none(), "{:02x?}", &data[good.len()..good.len() + 3]);
+    }
+}
+
+#[test]
+fn with_copies_clamps_and_keeps_the_rest() {
+    let env = vector_envelope();
+    let six = env.with_copies(6);
+    assert_eq!(six.copies, 6);
+    assert_eq!(CourierEnvelope { copies: env.copies, ..six }, env);
+    assert_eq!(env.with_copies(0).copies, 1);
+    assert_eq!(env.with_copies(200).copies, MAX_COPIES);
+}

@@ -78,6 +78,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn errors_read_as_the_settings_hints() {
+        assert_eq!(RelayError::LimitReached.to_string(), "you can add up to 8 relays.");
+        assert_eq!(RelayError::NeedsTor.to_string(), ".onion relays need tor: turn on tor above first.");
+    }
+
+    #[test]
     fn normalizes_like_ios() {
         assert_eq!(normalize_relay(" Relay.Example.com ").as_deref(), Some("wss://relay.example.com"));
         assert_eq!(normalize_relay("https://r.io:443/").as_deref(), Some("wss://r.io"));

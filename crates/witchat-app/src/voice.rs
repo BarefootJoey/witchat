@@ -216,6 +216,33 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Our 16 kbps notes open in Windows' own AAC decoder (an AudioGraph file
+    /// node parses and decodes the whole track). Needs an audio device:
+    /// `cargo test -p witchat-app -- --ignored windows_decodes`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_decodes_our_voice_notes() {
+        use windows::core::HSTRING;
+        use windows::Media::Audio::{AudioFileNodeCreationStatus, AudioGraph, AudioGraphSettings};
+        use windows::Media::Render::AudioRenderCategory;
+        use windows::Storage::StorageFile;
+        let tone: Vec<f32> = (0..32_000).map(|i| 0.3 * (i as f32 * 0.17).sin()).collect();
+        let path = std::env::temp_dir().join(format!("witchat_decode_{}.m4a", std::process::id()));
+        std::fs::write(&path, crate::ptt_audio::encode_note(&tone).unwrap()).unwrap();
+        let settings = AudioGraphSettings::Create(AudioRenderCategory::Speech).unwrap();
+        let graph = AudioGraph::CreateAsync(&settings).unwrap().get().unwrap().Graph().unwrap();
+        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str())).unwrap().get().unwrap();
+        let node = graph.CreateFileInputNodeAsync(&file).unwrap().get().unwrap();
+        let status = node.Status().unwrap();
+        let ms = node.FileInputNode().and_then(|n| n.Duration()).map(|d| d.Duration / 10_000);
+        let _ = graph.Close();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(status, AudioFileNodeCreationStatus::Success);
+        let ms = ms.unwrap();
+        assert!((1900..=2100).contains(&ms), "{ms} ms");
+    }
+
     #[cfg(windows)]
     fn silent_wav(rate: u32, samples: u32) -> Vec<u8> {
         let data = samples * 2;

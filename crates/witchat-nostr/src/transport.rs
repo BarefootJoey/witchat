@@ -21,14 +21,18 @@ pub enum Transport {
 }
 
 impl Transport {
-    /// `None` (off) or a `host:port` SOCKS address; anything else is refused.
+    /// Only an explicit off setting selects a direct connection. A blank
+    /// address in an enabled proxy field is a configuration error.
     pub fn from_setting(proxy: Option<&str>) -> Result<Self, String> {
-        match proxy.map(str::trim).filter(|p| !p.is_empty()) {
+        match proxy {
             None => Ok(Self::Direct),
             Some(addr) => addr
-                .parse()
+                .trim()
+                .parse::<SocketAddr>()
+                .ok()
+                .filter(|addr| addr.port() != 0)
                 .map(Self::Tor)
-                .map_err(|_| format!("{addr} is not a proxy address like {TOR_BROWSER_PROXY}")),
+                .ok_or_else(|| format!("enter a Tor proxy address like {TOR_BROWSER_PROXY}")),
         }
     }
 
@@ -104,14 +108,22 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn only_a_proxy_is_tor() {
+        assert!(!Transport::Direct.is_tor());
+        assert!(Transport::Tor(TOR_BROWSER_PROXY.parse().unwrap()).is_tor());
+    }
+
+    #[test]
     fn settings_parse_to_a_transport() {
         assert_eq!(Transport::from_setting(None), Ok(Transport::Direct));
-        assert_eq!(Transport::from_setting(Some("  ")), Ok(Transport::Direct));
+        for invalid in ["", "  ", "127.0.0.1:0", "localhost:9050"] {
+            assert!(Transport::from_setting(Some(invalid)).is_err());
+        }
         assert_eq!(
             Transport::from_setting(Some(TOR_BROWSER_PROXY)),
             Ok(Transport::Tor("127.0.0.1:9150".parse().unwrap()))
         );
-        assert!(Transport::from_setting(Some("localhost:9050")).is_err());
+        assert_eq!(Transport::from_setting(Some(" 127.0.0.1:9150 ")), Transport::from_setting(Some(TOR_BROWSER_PROXY)));
     }
 
     #[tokio::test]

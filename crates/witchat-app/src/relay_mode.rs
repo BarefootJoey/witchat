@@ -10,23 +10,26 @@ use crate::worker_diag::DiagCommand;
 use anyhow::Result;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
-use witchat_nostr::Transport;
 
 pub const PROFILE: &str = "relay";
 const REPORT_EVERY: Duration = Duration::from_secs(15 * 60);
 const FIRST_REPORT: Duration = Duration::from_secs(60);
 
-pub fn run(radio: mesh_worker::Radio, nickname: Option<String>, stay_awake: bool) -> Result<()> {
-    let settings =
-        crate::social::Social::default_path().and_then(|p| crate::social::Social::load(&p).ok()).unwrap_or_default();
-    let transport = Transport::from_setting(settings.tor_proxy.as_deref()).unwrap_or_else(|err| {
-        tracing::warn!(%err, "relay: tor setting ignored");
-        Transport::Direct
-    });
-    let handle = mesh_worker::spawn(radio, nickname, transport)?;
+pub fn run(
+    radio: mesh_worker::Radio,
+    nickname: Option<String>,
+    stay_awake: bool,
+    gateway: bool,
+    startup: crate::Startup,
+) -> Result<()> {
+    let handle = mesh_worker::spawn(radio, nickname, startup.transport)?;
     let _ = handle.tx.send(Command::StayAwake(stay_awake));
-    let _ = handle.tx.send(Command::Relays(settings.relays.clone()));
+    let _ = handle.tx.send(Command::Gateway(gateway));
+    let _ = handle.tx.send(Command::Relays(startup.social.relays));
     say("relaying for the mesh with no window; Ctrl-C stops it");
+    if gateway {
+        say("sharing this PC's internet with the mesh (gateway)");
+    }
     if let Some(dir) = crate::app_dirs::data_dir() {
         say(&format!("relay identity and settings: {}", dir.display()));
     }

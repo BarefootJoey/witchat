@@ -11,9 +11,14 @@ HRESULT `0x800710DF` (`The device is not ready for use`) means the adapter exist
 
 Only one copy of witchat can use Bluetooth: two would fight over the same phones. Starting the window app again brings the running one to the front; `--relay` or `--scan` next to another copy exits with a message naming it. If several phones are refused in a row, witchat says **Bluetooth on this PC is refusing every bitchat phone**: close any other Bluetooth tool, then toggle Bluetooth off and on. In the sidebar, two minutes with nobody found adds the same tips, plus the one most first runs need: an iPhone must have bitchat open (not in the background) to be found.
 
-witchat always scans for and connects to phones that are advertising. If `BluetoothAdapter.IsPeripheralRoleSupported` is true, it also publishes the bitchat GATT service with WinRT `GattServiceProvider` and advertises it, so phones can connect to the PC. The footer reads `advertising bitchat service…` or `central-only: <reason>`. If it says central-only right after witchat starts, quit and open it again; Windows sometimes refuses the first try. A phone that subscribes appears in the log as `phone subscribed to our GATT server` and becomes a link like any other. One Android phone has connected in this way and chatted (16 Oct 2026). Official phones also mesh over **Wi-Fi Aware**; witchat does not. A phone that only learns about witchat over Wi-Fi will not appear in the peer list until it advertises Bluetooth.
+witchat always scans for and connects to phones that are advertising. If `BluetoothAdapter.IsPeripheralRoleSupported` is true, it also publishes the bitchat GATT service with WinRT `GattServiceProvider` and advertises it, so phones can connect to the PC. The footer reads `advertising bitchat service…` or `central-only: <reason>`. Windows sometimes refuses the first try. Witchat then tries again after 30 s, and on a growing delay up to 10 minutes, and the footer says a retry is coming; Bluetooth turned off and on starts it again too. A phone that subscribes appears in the log as `phone subscribed to our GATT server` and becomes a link like any other. One Android phone has connected in this way and chatted (16 Oct 2026). Official phones also mesh over **Wi-Fi Aware**; witchat does not. A phone that only learns about witchat over Wi-Fi will not appear in the peer list until it advertises Bluetooth.
 
-The independent [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Windows preview is a 30-second advertisement scanner. It does not connect, handshake, or chat. Witchat is the messenger; do not treat that preview as a second PC on the mesh.
+## Phones do not come back after a restart
+
+After witchat quits and starts again quickly, Windows can keep holding the old Bluetooth connection to a phone, so the phone never reappears. Witchat notices this and offers **reset Bluetooth**: it turns the radio off and on and starts witchat again (headphones drop for a few seconds). The same button is on the debug tab. If a phone connects on its own first, the offer goes away, since the radio works after all.
+
+- `witchat --ble-links`, run with witchat closed, says whether Windows still holds a phone's connection.
+- A headless `--relay` has nobody to press the button, so it resets once by itself and does not try again.
 
 ## cargo not recognized
 
@@ -54,7 +59,7 @@ A newly built unsigned `witchat.exe` in OneDrive/Desktop looks like ransomware t
 This is Defender, not a broken binary.
 
 1. In the Defender toast or **Windows Security → Protection history**, open the event and choose **Actions → Allow on device** (or Allow).
-2. Do **not** start it from a PowerShell session inside an IDE (Defender can treat that host as the blocked process). In File Explorer open `dist\windows` and double-click `witchat.exe` (or `run-witchat.cmd`).
+2. Do **not** start it from a PowerShell session inside an IDE (Defender can treat that host as the blocked process). In File Explorer open `dist\windows` and double-click `witchat.exe`.
 3. If it still dies: **Windows Security → Virus & threat protection → Manage settings → Exclusions → Add folder**  
    the folder that holds `witchat.exe`, e.g. `%USERPROFILE%\Downloads\witchat-windows`
 4. Optional (admin PowerShell, from that folder):  
@@ -78,6 +83,7 @@ Use **one** of the two programs below. Do not point witchat at both at once.
 4. Wait for the green line: relays see Tor's address, not yours. Orange means nothing is answering yet; leave Tor Browser open, or wait until the service has bootstrapped.
 
 Location presence (so phones count you in `[N people]` without a post) is sent only while this line is green and you have a location fix.
+
 ### Tor Browser (simplest)
 
 1. Download only from [https://www.torproject.org/download/](https://www.torproject.org/download/) (64-bit / `x86_64` on a normal PC). Not the Microsoft Store, not a random installer.
@@ -91,21 +97,22 @@ You do not need to browse the web in Tor Browser for witchat. Closing it turns t
 
 This is the standalone `tor.exe`, not a browser. It listens on **9050**, can start with Windows, and needs no window. Download it from [https://www.torproject.org/download/tor/](https://www.torproject.org/download/tor/) (**Windows x86_64** Expert Bundle). Keep the `.tar.gz` out of this repo.
 
-The Expert Bundle's `tor.exe` is **not** Authenticode-signed. `Get-AuthenticodeSignature` reporting `NotSigned` is expected. Check the archive against Tor's hash list instead (example for 15.0.25; use the matching folder for a newer file):
+The Expert Bundle's `tor.exe` is **not** Authenticode-signed. `Get-AuthenticodeSignature` reporting `NotSigned` is expected. Check the archive against Tor's hash list instead. Set `$v` to the version in the file name you downloaded (16.0.4 is only an example). Tor moves old versions from `dist.torproject.org` to `archive.torproject.org/tor-package-archive/torbrowser/`.
 
 ```
-(Invoke-WebRequest -UseBasicParsing 'https://dist.torproject.org/torbrowser/15.0.25/sha256sums-signed-build.txt').Content
-Get-FileHash $env:USERPROFILE\Downloads\tor-expert-bundle-windows-x86_64-15.0.25.tar.gz
+$v = '16.0.4'
+(Invoke-WebRequest -UseBasicParsing "https://dist.torproject.org/torbrowser/$v/sha256sums-signed-build.txt").Content
+Get-FileHash "$env:USERPROFILE\Downloads\tor-expert-bundle-windows-x86_64-$v.tar.gz"
 ```
 
 The SHA-256 lines must match. Optional: also verify that hash list with Tor's PGP key ([how to verify a download](https://support.torproject.org/tbb/how-to-verify-signature/)).
 
 Unpack and install as a service. Run **PowerShell as administrator**, one line at a time:
 
-1. Unpack:
+1. Unpack (this is a new window, so set `$v` here again first):
 
 ```
-New-Item -ItemType Directory -Force 'C:\Program Files\Tor','C:\ProgramData\Tor' | Out-Null; tar -xzf "$env:USERPROFILE\Downloads\tor-expert-bundle-windows-x86_64-15.0.25.tar.gz" -C 'C:\Program Files\Tor'; Get-Item 'C:\Program Files\Tor\tor\tor.exe'
+New-Item -ItemType Directory -Force 'C:\Program Files\Tor','C:\ProgramData\Tor' | Out-Null; tar -xzf "$env:USERPROFILE\Downloads\tor-expert-bundle-windows-x86_64-$v.tar.gz" -C 'C:\Program Files\Tor'; Get-Item 'C:\Program Files\Tor\tor\tor.exe'
 ```
 
 2. Settings file (localhost only, port 9050):
@@ -168,7 +175,7 @@ Noise/Ed25519 keys live in `%APPDATA%\witchat\witchat\data\identity.json` (Roami
 
 ## Headless relay
 
-`witchat.exe --relay` relays for the mesh in a console window with no GUI, for a PC left on. It is its own node: identity, settings and logs live in a `relay` folder (`%APPDATA%\witchat\witchat\data\relay`, logs under `%LOCALAPPDATA%\witchat\witchat\data\relay\logs`), so private messages to your own identity never land on a process nobody reads. While on mains power it keeps Windows from idle sleep (`powercfg /requests` in an admin prompt lists it); `--allow-sleep` turns that off. Every 15 minutes it logs what it did for the mesh, as counts. Ctrl-C stops it.
+`witchat.exe --relay` relays for the mesh in a console window with no GUI, for a PC left on. It is its own node: identity, settings and logs live in a `relay` folder (`%APPDATA%\witchat\witchat\data\relay`, logs under `%LOCALAPPDATA%\witchat\witchat\data\relay\logs`), so private messages to your own identity never land on a process nobody reads. While on mains power it keeps Windows from idle sleep (`powercfg /requests` in an admin prompt lists it); `--allow-sleep` turns that off. `--gateway` shares the PC's internet with phones in range that have none (location channels only). Every 15 minutes it logs what it did for the mesh, as counts. Ctrl-C stops it.
 
 Bluetooth needs your signed-in session, so start it at logon rather than as a service:
 
@@ -186,7 +193,7 @@ Witchat writes rotating daily files (keeps 7) to:
 
 Example: `%LOCALAPPDATA%\witchat\witchat\data\logs\witchat.2026-10-15.log` (the date is UTC)
 
-The GUI status line shows `logs <path>` at startup. Default file level is `debug` for witchat crates. Override with `RUST_LOG=witchat_ble=trace`. Do not commit log files; they may include BLE addresses (not identity secrets).
+The GUI status line shows `logs <path>` at startup. The default file level is `info`; **verbose logging** on the debug tab adds per-packet and per-device detail. Override with `RUST_LOG=witchat_ble=trace`. Do not commit log files; they may include BLE addresses (not identity secrets).
 
 ## Build
 

@@ -62,18 +62,54 @@ fn encode_packet(kind: NoisePayloadType, body: &[u8], sender: [u8; 8], recipient
     Some(format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(packet.encode(true)?)))
 }
 
-pub fn decode(content: &str) -> Option<Embedded> {
+/// What a `bitchat1:` gift wrap carries: a Noise payload for DMs, or group
+/// traffic for the core (a sealed `0x25` message, or `0x11` carrying a
+/// group invite or key update, as iOS `NostrEmbeddedBitChat` sends them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Carried {
+    Noise(Embedded),
+    Group(Packet),
+}
+
+/// A group packet built by the core, as `bitchat1:`.
+pub fn encode_group(packet: &Packet) -> Option<String> {
+    Some(format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(packet.encode(true)?)))
+}
+
+pub fn decode_carried(content: &str) -> Option<Carried> {
+    let packet = decode_packet(content)?;
+    let group_state = |p: &Packet| {
+        p.type_id == MessageType::NoiseEncrypted as u8
+            && matches!(
+                p.payload.first().and_then(|k| NoisePayloadType::from_u8(*k)),
+                Some(NoisePayloadType::GroupInvite | NoisePayloadType::GroupKeyUpdate)
+            )
+    };
+    if packet.type_id == MessageType::GroupMessage as u8 || group_state(&packet) {
+        return Some(Carried::Group(packet));
+    }
+    embedded_of(&packet).map(Carried::Noise)
+}
+
+fn decode_packet(content: &str) -> Option<Packet> {
     let encoded = content.strip_prefix(PREFIX)?;
     if encoded.len() > MAX_PACKET_BYTES * 4 / 3 + 4 {
         return None;
     }
     let data = URL_SAFE_NO_PAD.decode(encoded.trim_end_matches('=')).ok()?;
-    let packet = Packet::decode(&data)?;
+    Packet::decode(&data)
+}
+
+fn embedded_of(packet: &Packet) -> Option<Embedded> {
     if packet.type_id != MessageType::NoiseEncrypted as u8 {
         return None;
     }
     let (&kind, body) = packet.payload.split_first()?;
     Some(Embedded { kind: NoisePayloadType::from_u8(kind)?, body: body.to_vec(), sender_id: packet.sender_id })
+}
+
+pub fn decode(content: &str) -> Option<Embedded> {
+    embedded_of(&decode_packet(content)?)
 }
 
 #[cfg(test)]
@@ -112,5 +148,34 @@ mod tests {
         assert_eq!((pm.message_id.as_str(), pm.content.as_str()), ("G-1", "hi #dn"));
         let ack = decode(&encode_ack_unlinkable(NoisePayloadType::ReadReceipt, "G-1").unwrap()).unwrap();
         assert_eq!((ack.kind, ack.body.as_slice()), (NoisePayloadType::ReadReceipt, b"G-1".as_slice()));
+    }
+    #[test]
+    fn group_packets_come_back_as_group_traffic() {
+        let message = Packet::new(MessageType::GroupMessage as u8, [1; 8], vec![9; 40]).with_ttl(NOSTR_TTL);
+        let text = encode_group(&message).unwrap();
+        assert_eq!(
+            decode_carried(&text),
+            Some(Carried::Group(Packet::decode(&message.encode(true).unwrap()).unwrap()))
+        );
+        assert!(decode(&text).is_none(), "not a DM");
+        for kind in [NoisePayloadType::GroupInvite, NoisePayloadType::GroupKeyUpdate] {
+            let state = Packet::new(MessageType::NoiseEncrypted as u8, [1; 8], vec![kind as u8, 5, 6]);
+            assert!(matches!(decode_carried(&encode_group(&state).unwrap()), Some(Carried::Group(_))));
+        }
+        let dm = encode_private("hi", "ID", [1; 8], [2; 8]).unwrap();
+        assert!(matches!(decode_carried(&dm), Some(Carried::Noise(e)) if e.kind == NoisePayloadType::PrivateMessage));
+        assert!(decode_carried("hello").is_none());
+        let public = Packet::new(MessageType::Message as u8, [1; 8], vec![NoisePayloadType::GroupInvite as u8, 5]);
+        assert!(decode_carried(&encode_group(&public).unwrap()).is_none(), "only 0x11 carries group state");
+    }
+
+    #[test]
+    fn the_encoded_size_limit_is_inclusive() {
+        // Decoding trims `=`, so padding a small packet reaches the limit.
+        let limit = 65_536 * 4 / 3 + 4;
+        let small = encode_private("hi", "M1", [1; 8], [2; 8]).unwrap();
+        let padded = |len: usize| format!("{small}{}", "=".repeat(len - (small.len() - PREFIX.len())));
+        assert!(decode(&padded(limit)).is_some());
+        assert!(decode(&padded(limit + 1)).is_none());
     }
 }

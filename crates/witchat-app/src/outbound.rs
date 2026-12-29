@@ -28,6 +28,38 @@ const BULK_BYTES: usize = 16 * 469;
 /// Progress events per transfer (every 5 %).
 const PROGRESS_STEPS: usize = 20;
 
+/// How much of a packet reached the radio: each frame counts once some
+/// link's queue took it. Queued is not delivered; nothing here says a
+/// phone heard it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queued {
+    /// Every frame reached at least one link.
+    All,
+    /// Some frames reached no link, so no receiver can rebuild it.
+    Partly,
+    /// No frame reached any link.
+    None,
+}
+
+impl Queued {
+    fn of(frames: usize, missed: usize) -> Self {
+        match missed {
+            0 if frames > 0 => Queued::All,
+            m if m >= frames => Queued::None,
+            _ => Queued::Partly,
+        }
+    }
+}
+
+/// What a chat line says once its file is done going to the radio.
+pub fn queued_label(queued: Queued) -> &'static str {
+    match queued {
+        Queued::All => "sent",
+        Queued::Partly => "partly sent - a link dropped part-way, send it again",
+        Queued::None => "not sent - no Bluetooth link took it",
+    }
+}
+
 /// Where frames go: the live BLE links, or a test double.
 pub(crate) trait FrameSink: Send + Sync + 'static {
     /// Send on every link not in `skip`; returns how many accepted.
@@ -167,9 +199,7 @@ impl Outbound {
             }
         }
         let Some((urgent, bulk)) = &self.lanes else {
-            if report {
-                report_undelivered(&self.evt_tx);
-            }
+            outcome(&self.evt_tx, progress.as_ref(), report, Queued::None);
             return;
         };
         let large = packet.encode(false).is_some_and(|b| b.len() > BULK_BYTES);
@@ -197,14 +227,17 @@ struct Transfer {
     job: Job,
     frames: Option<Vec<Vec<u8>>>,
     next: usize,
+    /// Most links any one frame reached, for the log.
     delivered: usize,
+    /// Frames no link took.
+    missed: usize,
     reported_step: usize,
     started: Instant,
 }
 
 impl Transfer {
     fn new(job: Job) -> Self {
-        Self { job, frames: None, next: 0, delivered: 0, reported_step: 0, started: Instant::now() }
+        Self { job, frames: None, next: 0, delivered: 0, missed: 0, reported_step: 0, started: Instant::now() }
     }
 }
 
@@ -244,20 +277,21 @@ async fn run<S: FrameSink>(
 }
 
 async fn send_all<S: FrameSink>(sink: &S, job: &Job, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) {
-    let mut delivered = 0;
     let frames = frames_for_link(&job.packet, sink.write_limit().await);
     let skip = job.skip(frames.len());
-    for frame in frames {
-        delivered = delivered.max(sink.broadcast(&frame, &skip).await);
+    let mut missed = 0;
+    for frame in &frames {
+        if sink.broadcast(frame, &skip).await == 0 {
+            missed += 1;
+        }
     }
-    if delivered == 0 {
+    let queued = Queued::of(frames.len(), missed);
+    if queued == Queued::None {
         if let Ok(mut stats) = stats.lock() {
             stats.no_link += 1;
         }
-        if job.report {
-            report_undelivered(evt_tx);
-        }
     }
+    outcome(evt_tx, job.progress.as_ref(), job.report, queued);
 }
 
 /// Send one fragment of a transfer. Returns true when it is finished.
@@ -271,129 +305,62 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     let frames = t.frames.as_deref().unwrap_or_default();
     let total = frames.len();
     if let Some(frame) = frames.get(t.next) {
-        t.delivered = t.delivered.max(sink.broadcast(frame, &t.job.skip(total)).await);
+        let links = sink.broadcast(frame, &t.job.skip(total)).await;
+        t.delivered = t.delivered.max(links);
+        t.missed += usize::from(links == 0);
         t.next += 1;
     }
     let done = t.next >= total;
-    let step_now = (t.next * PROGRESS_STEPS).checked_div(total).unwrap_or(PROGRESS_STEPS);
+    if done {
+        let queued = Queued::of(total, t.missed);
+        let secs = t.started.elapsed().as_secs_f32();
+        tracing::info!(
+            frames = total,
+            missed = t.missed,
+            links = t.delivered,
+            secs,
+            ?queued,
+            "file: transfer finished"
+        );
+        // The outcome replaces the last percent, so a file a link missed
+        // never shows as sent, even for a moment (issue #11).
+        outcome(evt_tx, t.job.progress.as_ref(), t.job.report, queued);
+        return true;
+    }
+    let step_now = t.next * PROGRESS_STEPS / total;
     if let Some(id) = &t.job.progress {
-        if step_now > t.reported_step || done {
+        if step_now > t.reported_step {
             t.reported_step = step_now;
             let percent = (step_now * 100 / PROGRESS_STEPS) as u8;
             let _ = evt_tx.send(UiEvent::Progress { id: id.clone(), percent });
         }
     }
-    if done {
-        let secs = t.started.elapsed().as_secs_f32();
-        tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
-        if t.job.report && t.delivered == 0 {
-            report_undelivered(evt_tx);
-        }
-    }
-    done
+    false
 }
 
-fn report_undelivered(tx: &Sender<UiEvent>) {
-    let _ = tx.send(UiEvent::Error(
-        "not delivered over BLE - no live GATT link. Keep the phone in range; witchat will reconnect.".into(),
-    ));
+pub(crate) const PARTLY_SENT: &str =
+    "only partly sent over BLE - a link dropped part-way. Keep the phone in range and send it again.";
+pub(crate) const NOT_SENT: &str =
+    "not delivered over BLE - no live GATT link. Keep the phone in range; witchat will reconnect.";
+
+/// A file's outcome goes on its chat line; another packet the user sent
+/// that did not fully reach the radio raises an error.
+fn outcome(tx: &Sender<UiEvent>, progress: Option<&String>, report: bool, queued: Queued) {
+    if let Some(id) = progress {
+        let _ = tx.send(UiEvent::FileQueued { id: id.clone(), queued });
+        return;
+    }
+    if !report {
+        return;
+    }
+    let text = match queued {
+        Queued::All => return,
+        Queued::Partly => PARTLY_SENT,
+        Queued::None => NOT_SENT,
+    };
+    let _ = tx.send(UiEvent::Error(text.into()));
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-    use witchat_protocol::{Fragment, MessageType};
-
-    /// Records frames in send order; each takes a millisecond, like a slow radio.
-    #[derive(Default)]
-    struct Recorder(Mutex<Vec<Vec<u8>>>, Mutex<Vec<Vec<String>>>);
-
-    impl FrameSink for Recorder {
-        async fn broadcast(&self, frame: &[u8], skip: &[String]) -> usize {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            self.0.lock().unwrap().push(frame.to_vec());
-            self.1.lock().unwrap().push(skip.to_vec());
-            1
-        }
-
-        async fn write_limit(&self) -> Option<usize> {
-            Some(LINK_LIMIT)
-        }
-    }
-
-    const LINK_LIMIT: usize = 244;
-
-    fn packet(type_id: MessageType, len: usize) -> Packet {
-        let payload = (0..len as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
-        Packet::new(type_id as u8, [7; 8], payload)
-    }
-
-    #[tokio::test]
-    async fn the_broadcast_subset_applies_only_to_one_frame_packets() {
-        let sink = Recorder::default();
-        let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
-        let plan = Plan { skip: vec!["in:A".into()], skip_single: vec!["B".into()], spool: false };
-        for len in [40, 2_000] {
-            let job =
-                Job { packet: packet(MessageType::Message, len), plan: plan.clone(), report: false, progress: None };
-            send_all(&sink, &job, &evt_tx, &Mutex::default()).await;
-        }
-        let skips = sink.1.lock().unwrap().clone();
-        assert!(skips.len() > 2, "the long one went out in fragments");
-        assert_eq!(skips[0], ["in:A", "B"]);
-        assert!(skips[1..].iter().all(|s| s == &["in:A"]), "every fragment reaches every chosen link");
-    }
-
-    #[tokio::test]
-    async fn control_packets_overtake_a_file_in_flight() {
-        let sink = Arc::new(Recorder::default());
-        let (urgent_tx, urgent_rx) = unbounded_channel();
-        let (bulk_tx, bulk_rx) = unbounded_channel();
-        let (evt_tx, evt_rx) = std::sync::mpsc::channel();
-        let task = tokio::spawn(run(sink.clone(), urgent_rx, bulk_rx, evt_tx, Default::default()));
-
-        let file = packet(MessageType::FileTransfer, 40_000);
-        bulk_tx.send(Job { packet: file, plan: Plan::default(), report: true, progress: Some("f".into()) }).unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let ack = packet(MessageType::NoiseEncrypted, 40);
-        urgent_tx.send(Job { packet: ack, plan: Plan::default(), report: false, progress: None }).unwrap();
-        let task_done = async {
-            loop {
-                let sent = sink.0.lock().unwrap().clone();
-                let fragments =
-                    sent.iter().filter_map(|f| Packet::decode(f)).filter(|p| p.type_id == MessageType::Fragment as u8);
-                if fragments.filter_map(|p| Fragment::decode(&p.payload)).any(|f| f.index + 1 == f.total) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), task_done).await.unwrap();
-        drop((urgent_tx, bulk_tx));
-        task.await.unwrap();
-
-        let sent: Vec<Packet> = sink.0.lock().unwrap().iter().map(|f| Packet::decode(f).unwrap()).collect();
-        assert!(sink.0.lock().unwrap().iter().all(|f| f.len() <= LINK_LIMIT), "each frame fits one write");
-        let ack_at = sent.iter().position(|p| p.type_id == MessageType::NoiseEncrypted as u8).unwrap();
-        assert!(ack_at < 100, "ack waited behind {ack_at} file fragments");
-        let order: Vec<u16> = sent
-            .iter()
-            .filter_map(|p| Fragment::decode(&p.payload).filter(|_| p.type_id == MessageType::Fragment as u8))
-            .map(|f| f.index)
-            .collect();
-        assert!(order.len() > 150);
-        assert!(order.windows(2).all(|w| w[1] == w[0] + 1), "fragments stay in order");
-
-        let progress: Vec<u8> = evt_rx
-            .try_iter()
-            .filter_map(|e| match e {
-                UiEvent::Progress { percent, .. } => Some(percent),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(progress.len(), PROGRESS_STEPS);
-        assert_eq!(progress.last(), Some(&100));
-        assert!(progress.windows(2).all(|w| w[0] < w[1]));
-    }
-}
+#[path = "outbound_tests.rs"]
+mod tests;

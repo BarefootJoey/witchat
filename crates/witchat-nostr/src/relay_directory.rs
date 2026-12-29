@@ -256,3 +256,7 @@ mod tests {
         assert!(count >= MIN_REMOTE_ENTRIES);
     }
 }
+
+#[cfg(test)]
+#[path = "relay_directory_tests.rs"]
+mod bounds_tests;

@@ -58,22 +58,16 @@ pub fn build(ids: &[[u8; 16]], max_bytes: usize, target_fpr: f64) -> Filter {
     let cap = estimate_max_elements(max_bytes, p);
     let m = hash_range(ids.len().min(cap), p).max(1);
     let modulo = u64::from(m);
-    let encode_first = |count: usize| {
-        let mut mapped: Vec<u64> = ids[..count].iter().map(|id| map_hash(h64(id), modulo)).collect();
-        mapped.sort_unstable();
-        let mapped = normalize(&mapped, modulo);
-        if mapped.is_empty() {
-            Vec::new()
-        } else {
-            encode(&mapped, p)
-        }
-    };
-    let mut count = ids.len().min(cap);
-    let mut data = encode_first(count);
-    while data.len() > max_bytes && count > 1 {
-        count = ((count * 9) / 10).max(1);
-        data = encode_first(count);
-    }
+    // No trim loop is needed (iOS keeps one that never iterates): the
+    // deltas sum to at most m <= count << p, so the unary parts total at
+    // most `count` bits and the whole stream at most count * (p + 2) bits,
+    // which `estimate_max_elements` keeps within `max_bytes`. Only its
+    // one-element floor can overflow, on a budget under p + 2 bits.
+    let count = ids.len().min(cap);
+    let mut mapped: Vec<u64> = ids[..count].iter().map(|id| map_hash(h64(id), modulo)).collect();
+    mapped.sort_unstable();
+    let mapped = dedup_nonzero(&mapped);
+    let data = if mapped.is_empty() { Vec::new() } else { encode(&mapped, p) };
     if data.len() > max_bytes {
         return Filter { p, m, data: Vec::new(), included: 0 };
     }
@@ -157,11 +151,12 @@ fn map_hash(hash: u64, modulo: u64) -> u64 {
     }
 }
 
-fn normalize(values: &[u64], modulo: u64) -> Vec<u64> {
+/// Sorted values without repeats or zeros. `map_hash` already keeps them
+/// below `m`, so no clamp is needed.
+fn dedup_nonzero(values: &[u64]) -> Vec<u64> {
     let mut out = Vec::with_capacity(values.len());
     let mut last = 0;
-    for &value in values {
-        let v = value.min(modulo - 1);
+    for &v in values {
         if v > last {
             out.push(v);
             last = v;
@@ -172,7 +167,8 @@ fn normalize(values: &[u64], modulo: u64) -> Vec<u64> {
 
 fn encode(sorted: &[u64], p: u8) -> Vec<u8> {
     let mut writer = BitWriter::default();
-    let mask = if p >= 64 { u64::MAX } else { (1u64 << p) - 1 };
+    // p <= MAX_P (32), so the shift cannot overflow.
+    let mask = (1u64 << p) - 1;
     let mut prev = 0u64;
     for &v in sorted {
         let x = v.wrapping_sub(prev);

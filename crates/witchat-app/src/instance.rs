@@ -44,7 +44,7 @@ pub fn claim(mode: &str) -> io::Result<Claim> {
 }
 
 fn claim_in(dir: &Path, mode: &str) -> io::Result<Claim> {
-    fs::create_dir_all(dir)?;
+    crate::private_file::create_dir_all(dir)?;
     let file = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK))?;
     match file.try_lock() {
         Ok(()) => {}

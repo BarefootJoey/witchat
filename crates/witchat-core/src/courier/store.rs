@@ -41,6 +41,9 @@ pub struct Carried {
     sprayed_to: Vec<[u8; 32]>,
     #[serde(default)]
     last_remote_ms: Option<u64>,
+    /// When a relay last took it as a bridge drop.
+    #[serde(default)]
+    last_bridge_ms: Option<u64>,
 }
 
 impl Carried {
@@ -146,6 +149,7 @@ impl CourierStore {
             copies: env.copies,
             sprayed_to: Vec::new(),
             last_remote_ms: None,
+            last_bridge_ms: None,
         });
         self.dirty = true;
         true
@@ -183,6 +187,22 @@ impl CourierStore {
         }
         self.dirty |= !out.is_empty();
         out
+    }
+
+    /// Mail to park on relays as bridge drops, one copy each. Offering one
+    /// starts no cooldown: [`Self::mark_bridge_published`] does, once a relay
+    /// took it.
+    pub fn bridge_candidates(&mut self, now_ms: u64, cooldown_ms: u64) -> Vec<CourierEnvelope> {
+        self.prune(now_ms);
+        let cooling = |c: &&Carried| c.last_bridge_ms.is_some_and(|t| now_ms.saturating_sub(t) < cooldown_ms);
+        self.items.iter().filter(|c| !cooling(c)).map(|c| c.envelope(1)).collect()
+    }
+
+    pub fn mark_bridge_published(&mut self, ciphertext: &[u8], now_ms: u64) {
+        if let Some(c) = self.items.iter_mut().find(|c| c.ciphertext == ciphertext) {
+            c.last_bridge_ms = Some(now_ms);
+            self.dirty = true;
+        }
     }
 
     /// Binary spray-and-wait: hand another trusted courier half of each

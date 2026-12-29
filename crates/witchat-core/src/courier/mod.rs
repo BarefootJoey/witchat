@@ -10,6 +10,7 @@
 //! - Recipient: envelopes whose daily tag matches our key are opened and
 //!   shown like any DM; duplicates are dropped by message id.
 
+mod bridge;
 pub mod store;
 
 use crate::events::{ChatLine, MeshEvent};
@@ -38,7 +39,7 @@ pub struct CourierState {
     /// Fingerprints of mutual favorites: the favorite courier tier.
     favorites: HashSet<String>,
     /// Fingerprints whose couriered mail is dropped unopened in the UI's stead.
-    blocked: HashSet<String>,
+    pub(crate) blocked: HashSet<String>,
     /// Noise keys of peers heard this run, so mail can be sealed to a peer
     /// after it drops out of the peer table.
     keys: HashMap<String, [u8; 32]>,
@@ -107,10 +108,6 @@ impl MeshRouter {
         self.courier.favorites = fingerprints.into_iter().collect();
     }
 
-    pub fn set_blocked(&mut self, fingerprints: impl IntoIterator<Item = String>) {
-        self.courier.blocked = fingerprints.into_iter().collect();
-    }
-
     /// iOS `BLEAnnounceTrustPolicy`, minus rejection: the announce is still
     /// shown, but only a verified one earns courier trust.
     pub(crate) fn announce_trust(&self, sender: &PeerId, packet: &Packet, ann: &Announcement) -> AnnounceTrust {
@@ -174,14 +171,15 @@ impl MeshRouter {
         }
     }
 
-    fn open_envelope(&mut self, env: &CourierEnvelope, now: u64, out: &mut Ingest) {
+    /// False only when the envelope would not open; true once handled.
+    fn open_envelope(&mut self, env: &CourierEnvelope, now: u64, out: &mut Ingest) -> bool {
         let opened = match env.prekey_id {
             Some(id) => self.open_prekey_mail(id, &env.ciphertext, out),
             None => oneway::open_courier(&env.ciphertext, &self.identity.noise_secret_bytes())
                 .map_err(|err| tracing::debug!(%err, "courier: tag matched but envelope did not open"))
                 .ok(),
         };
-        let Some((typed, sender_key)) = opened else { return };
+        let Some((typed, sender_key)) = opened else { return false };
         let pm = match typed.split_first() {
             Some((&ty, body)) if NoisePayloadType::from_u8(ty) == Some(NoisePayloadType::PrivateMessage) => {
                 PrivateMessage::decode(body)
@@ -190,15 +188,15 @@ impl MeshRouter {
         };
         let Some(pm) = pm else {
             tracing::debug!("courier: envelope carried something other than a private message");
-            return;
+            return true;
         };
         if !self.dm.first_receipt_of(&pm.message_id) {
             tracing::debug!(id = %pm.message_id, "courier: duplicate envelope dropped");
-            return;
+            return true;
         }
         if self.courier.blocked.contains(&fingerprint_hex(&sender_key)) {
             tracing::debug!("courier: envelope from a blocked sender dropped");
-            return;
+            return true;
         }
         let from = PeerId::from_noise_public_key(&sender_key);
         self.courier.remember_key(&from, sender_key);
@@ -213,7 +211,7 @@ impl MeshRouter {
         }
         if let Some(notice) = parse_favorite_notice(&pm.content) {
             out.events.push(MeshEvent::FavoriteNotice(from, notice));
-            return;
+            return true;
         }
         out.events.push(MeshEvent::PrivateMessage(ChatLine {
             id: pm.message_id,
@@ -224,6 +222,7 @@ impl MeshRouter {
             is_self: false,
             is_private: true,
         }));
+        true
     }
 
     /// A deposit must come straight from its depositor (full TTL, signed by
@@ -365,3 +364,7 @@ impl MeshRouter {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "bounds_tests.rs"]
+mod bounds_tests;

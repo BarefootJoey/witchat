@@ -86,8 +86,9 @@ impl VerificationQr {
     }
 
     /// Fresh within [`QR_MAX_AGE_SECS`]; a future date buys no extra time.
+    /// `ts` comes from a scanned code, so the gap is taken without overflow.
     pub fn is_fresh(&self, now_secs: i64) -> bool {
-        (now_secs - self.ts).abs() <= QR_MAX_AGE_SECS
+        now_secs.abs_diff(self.ts) <= QR_MAX_AGE_SECS.unsigned_abs()
     }
 }
 
@@ -187,8 +188,13 @@ fn percent_decode(value: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            // Two hex digits only: `from_str_radix` would also take a sign,
+            // reading `%+A` as 0x0A (upstream #1687).
+            let pair = bytes.get(i + 1..i + 3)?;
+            if !pair.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            out.push(u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -201,6 +207,32 @@ fn percent_decode(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qr_max_age_is_five_minutes() {
+        assert_eq!(QR_MAX_AGE_SECS, 300);
+    }
+
+    #[test]
+    fn tlv_reader_needs_the_right_tag_and_enough_bytes() {
+        let body = encode_challenge("ab", &[1, 2, 3]);
+        assert_eq!(parse_challenge(&body), Some(("ab".into(), vec![1, 2, 3])));
+        // Nonce first: tag 0x02 where 0x01 is expected, length fine.
+        let swapped = [&body[4..], &body[..4]].concat();
+        assert_eq!(parse_challenge(&swapped), None);
+        assert_eq!(parse_challenge(&body[..body.len() - 1]), None, "nonce cut");
+        let response = encode_response("ab", &[1], &[9; 64]);
+        assert_eq!(parse_response(&response), Some(("ab".into(), vec![1], vec![9; 64])));
+        assert_eq!(parse_response(&body), None, "no signature");
+    }
+
+    #[test]
+    fn percent_escapes_take_two_hex_digits_and_no_sign() {
+        assert_eq!(percent_decode("a%20b%C3%A5").as_deref(), Some("a b\u{e5}"));
+        for bad in ["%+A", "%-0", "%+0", "% A", "%G0", "%A", "%"] {
+            assert_eq!(percent_decode(bad), None, "{bad}");
+        }
+    }
 
     fn sample() -> VerificationQr {
         VerificationQr {
@@ -243,6 +275,11 @@ mod tests {
         assert!(qr.is_fresh(qr.ts + QR_MAX_AGE_SECS));
         assert!(!qr.is_fresh(qr.ts + QR_MAX_AGE_SECS + 1));
         assert!(!qr.is_fresh(qr.ts - QR_MAX_AGE_SECS - 1));
+        // An attacker-chosen ts at either end of i64 is stale, not a panic.
+        for (ts, now) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (i64::MIN, 0), (i64::MAX, -1)] {
+            assert!(!VerificationQr { ts, ..qr.clone() }.is_fresh(now));
+        }
+        assert!(VerificationQr { ts: i64::MIN, ..qr.clone() }.is_fresh(i64::MIN + QR_MAX_AGE_SECS));
     }
 
     #[test]

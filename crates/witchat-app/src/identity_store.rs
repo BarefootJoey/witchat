@@ -2,7 +2,8 @@
 //!
 //! On Windows the file is an envelope `{"protection":"dpapi","data":…}` around
 //! the identity JSON. On Linux with a session keyring it is
-//! `{"protection":"libsecret","data":…}`. A plaintext file from an older
+//! `{"protection":"libsecret","data":…}`, or `"passphrase"` when no keyring
+//! runs and the user set one ([`crate::passphrase_gate`]). A plaintext file from an older
 //! build is read once and rewritten protected when a keystore is available.
 
 use crate::app_dirs;
@@ -12,7 +13,6 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use witchat_crypto::{generate_default_nickname, is_placeholder_nickname, migrate_legacy_nickname, Identity};
 use zeroize::Zeroizing;
@@ -77,6 +77,7 @@ fn parse_protection(tag: &str) -> Result<Protection> {
     match tag {
         "dpapi" => Ok(Protection::Dpapi),
         "libsecret" => Ok(Protection::SecretService),
+        "passphrase" => Ok(Protection::Passphrase),
         other => bail!("identity.json uses unknown protection {other:?}"),
     }
 }
@@ -98,7 +99,7 @@ fn decode(raw: &str) -> Result<(Identity, Protection)> {
 fn encode(identity: &Identity) -> Result<String> {
     let json = Zeroizing::new(identity.to_json()?);
     match Protection::current() {
-        Protection::Dpapi | Protection::SecretService => {
+        Protection::Dpapi | Protection::SecretService | Protection::Passphrase => {
             let sealed = key_protect::protect(json.as_bytes())?;
             let envelope = Envelope { protection: Protection::current().tag().into(), data: B64.encode(sealed) };
             Ok(serde_json::to_string_pretty(&envelope)?)
@@ -110,28 +111,7 @@ fn encode(identity: &Identity) -> Result<String> {
 /// Writes beside the target and renames, so a crash never leaves half a key.
 fn save_at(path: &Path, identity: &Identity) -> Result<()> {
     let body = Zeroizing::new(encode(identity)?);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut file = owner_only_create(&tmp)?;
-        file.write_all(body.as_bytes())?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
-    Ok(())
-}
-
-#[cfg(unix)]
-pub(crate) fn owner_only_create(path: &Path) -> Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    Ok(fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn owner_only_create(path: &Path) -> Result<fs::File> {
-    Ok(fs::File::create(path)?)
+    crate::private_file::replace_synced(path, body.as_bytes())
 }
 
 fn identity_path() -> Result<PathBuf> {
@@ -173,6 +153,10 @@ mod tests {
             Protection::SecretService => {
                 assert!(!raw.contains(&secret), "secret leaked into protected file");
                 assert!(raw.contains("\"protection\": \"libsecret\""));
+            }
+            Protection::Passphrase => {
+                assert!(!raw.contains(&secret), "secret leaked into protected file");
+                assert!(raw.contains("\"protection\": \"passphrase\""));
             }
             Protection::OwnerOnlyFile => assert!(raw.contains(&secret)),
         }

@@ -68,13 +68,14 @@ fn url_len(rest: &str) -> Option<usize> {
     (trimmed.len() > "https://".len()).then_some(trimmed.len())
 }
 
+/// A character of a mentioned name, as iOS `[\p{L}0-9_]`.
+pub(super) fn is_name_char(c: char) -> bool {
+    c.is_alphabetic() || c.is_ascii_digit() || c == '_'
+}
+
 /// `(token length, end of the name part)`.
 fn mention_len(rest: &str) -> Option<(usize, usize)> {
-    let name_len: usize = rest[1..]
-        .chars()
-        .take_while(|c| c.is_alphabetic() || c.is_ascii_digit() || *c == '_')
-        .map(char::len_utf8)
-        .sum();
+    let name_len: usize = rest[1..].chars().take_while(|c| is_name_char(*c)).map(char::len_utf8).sum();
     if name_len == 0 {
         return None;
     }
@@ -106,11 +107,11 @@ pub(super) fn body_spans(content: &str, color: Color, me: &str, mentioned: bool)
                     Some(_) => format!("{name}{suffix}").eq_ignore_ascii_case(me),
                     None => !me.is_empty() && name.eq_ignore_ascii_case(me),
                 };
-                let tint = if to_me { theme::ORANGE } else { color };
+                let tint = if to_me { theme::p().orange } else { color };
                 span(format!("@{name}{suffix}")).color(tint).font(BOLD)
             }
             Token::Geohash(cell) => span(format!("#{cell}"))
-                .color(theme::GEO)
+                .color(theme::p().geo)
                 .font(font)
                 .underline(true)
                 .link(Message::JoinGeohash(cell.to_ascii_lowercase())),
